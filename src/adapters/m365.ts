@@ -1,3 +1,7 @@
+import { AdapterError, toAdapterError } from "./errors.js";
+import { buildMessageUrl, buildSearchRequest, nextCursorFor, type PageFilter } from "./m365-query.js";
+import { isRead, toFullMessage, toSummary } from "./m365-normalize.js";
+import { getJson, resolveLimit, type FetchFn } from "./read.js";
 import {
   NotImplementedError,
   type Account,
@@ -17,17 +21,49 @@ import {
  * (+ Mail.ReadWrite.Shared, Mail.Send.Shared for shared mailboxes).
  * Shared mailboxes are addressed as /users/{address}/... instead of /me/...
  * Attachments > 3 MB must use createUploadSession.
+ *
+ * Read path (search, getMessage): GET only, against graph.microsoft.com/v1.0 through the shared
+ * `getJson`, with the access token supplied per call. Request building is in m365-query.ts (see
+ * its header for how mixed search filters are handled), normalization in m365-normalize.ts.
+ * Nothing is logged and no attachment content is requested.
  */
 export class M365Adapter implements MailAdapter {
   readonly provider = "m365" as const;
+  private readonly fetchImpl: FetchFn | undefined;
 
-  // TODO(P0): GET {base}/messages?$search="..."&$top=..., map to MessageSummary
-  async search(_a: Account, _c: AdapterCredentials, _q: SearchQuery): Promise<SearchResult> {
-    throw new NotImplementedError(this.provider, "search");
+  /** `fetchImpl` is for tests; production uses the global `fetch`. */
+  constructor(options: { fetchImpl?: FetchFn } = {}) {
+    this.fetchImpl = options.fetchImpl;
   }
-  // TODO(P0): GET {base}/messages/{id}?$expand=attachments($select=id,name,contentType,size,isInline)
-  async getMessage(_a: Account, _c: AdapterCredentials, _id: string): Promise<Message> {
-    throw new NotImplementedError(this.provider, "getMessage");
+
+  async search(account: Account, creds: AdapterCredentials, q: SearchQuery): Promise<SearchResult> {
+    try {
+      const request = buildSearchRequest(account, q);
+      const json = await getJson(request.url, creds.accessToken ?? "", { fetchImpl: this.fetchImpl });
+      if (typeof json !== "object" || json === null || Array.isArray(json)) throw new AdapterError("provider_error");
+      const page = json as Record<string, unknown>;
+      const items = page.value;
+      // More items than `$top` asked for is unusable: the continuation would skip the extras.
+      if (!Array.isArray(items) || items.length > resolveLimit(q.limit)) throw new AdapterError("provider_error");
+      const messages = items
+        .map((item) => ({ item, summary: toSummary(account.accountId, item) }))
+        .filter(({ item, summary }) => matchesPageFilter(request.pageFilter, summary.date, summary.hasAttachment, item))
+        .map(({ summary }) => summary);
+      const nextCursor = nextCursorFor(request, page["@odata.nextLink"]);
+      return nextCursor === undefined ? { messages } : { messages, nextCursor };
+    } catch (err) {
+      throw toAdapterError(err);
+    }
+  }
+
+  async getMessage(account: Account, creds: AdapterCredentials, providerId: string): Promise<Message> {
+    try {
+      const url = buildMessageUrl(account, providerId);
+      const json = await getJson(url, creds.accessToken ?? "", { fetchImpl: this.fetchImpl });
+      return toFullMessage(account.accountId, json, providerId);
+    } catch (err) {
+      throw toAdapterError(err);
+    }
   }
   // TODO(P0): GET {base}/messages/{id}/attachments/{attId}/$value
   async getAttachment(_a: Account, _c: AdapterCredentials, _id: string, _att: string): Promise<AttachmentContent> {
@@ -47,4 +83,14 @@ export class M365Adapter implements MailAdapter {
   async health(_a: Account, _c: AdapterCredentials): Promise<"ok" | "reauth_required" | "error"> {
     throw new NotImplementedError(this.provider, "health");
   }
+}
+
+/** Text-mode searches cannot ask Graph for these constraints, so each returned item is checked here. */
+function matchesPageFilter(filter: PageFilter, date: string, hasAttachment: boolean, raw: unknown): boolean {
+  const ms = Date.parse(date);
+  if (filter.sinceMs !== undefined && ms < filter.sinceMs) return false;
+  if (filter.untilExclusiveMs !== undefined && ms >= filter.untilExclusiveMs) return false;
+  if (filter.unread !== undefined && isRead(raw) === filter.unread) return false;
+  if (filter.hasAttachment !== undefined && hasAttachment !== filter.hasAttachment) return false;
+  return true;
 }

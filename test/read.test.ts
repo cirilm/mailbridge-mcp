@@ -81,7 +81,7 @@ describe("AdapterError", () => {
 
   it.each([
     [401, "auth_expired"],
-    [403, "auth_expired"],
+    [403, "provider_error"],
     [404, "not_found"],
     [413, "too_large"],
     [429, "rate_limited"],
@@ -109,6 +109,10 @@ describe("AdapterError", () => {
     const existing = new AdapterError("rate_limited");
     expect(toAdapterError(existing)).toBe(existing);
     expect(toAdapterError({ status: 401 }).code).toBe("auth_expired");
+    expect(toAdapterError({ status: 403 }).code).toBe("provider_error");
+    expect(toAdapterError({ statusCode: 403 }).code).toBe("provider_error");
+    expect(toAdapterError({ code: "403" }).code).toBe("provider_error");
+    expect(toAdapterError({ code: 403 }).code).toBe("provider_error");
     expect(toAdapterError({ statusCode: 404 }).code).toBe("not_found");
     expect(toAdapterError({ code: "429" }).code).toBe("rate_limited");
     expect(toAdapterError({ code: "ECONNRESET" }).code).toBe("provider_error");
@@ -187,7 +191,7 @@ describe("getJson", () => {
 
   it.each([
     [401, "auth_expired"],
-    [403, "auth_expired"],
+    [403, "provider_error"],
     [404, "not_found"],
     [413, "too_large"],
     [429, "rate_limited"],
