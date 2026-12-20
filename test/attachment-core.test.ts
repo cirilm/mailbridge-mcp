@@ -292,6 +292,16 @@ describe("S3 attachment storage", () => {
     expect(regional.hostname).not.toContain("r2");
   });
 
+  it("accepts an endpoint at the root and rejects any path instead of dropping it silently", async () => {
+    for (const endpoint of ["https://storage.example.test", "https://storage.example.test/"]) {
+      const url = new URL(await createS3AttachmentStorage(s3Config({ endpoint, forcePathStyle: true })).presignGet(KEY, 60));
+      expect(url.origin).toBe("https://storage.example.test");
+    }
+    for (const endpoint of ["https://storage.example.test/prefix", "https://storage.example.test/prefix/", "https://storage.example.test//", "https://storage.example.test/a/b"]) {
+      expect(() => createS3AttachmentStorage(s3Config({ endpoint }))).toThrow("Invalid S3 attachment storage configuration.");
+    }
+  });
+
   it("uploads a private opaque object: octet-stream, attachment disposition, no filename, no metadata, no ACL", async () => {
     const captured: Captured[] = [];
     const storage = createS3AttachmentStorage(s3Config({ requestHandler: fakeHandler(captured) }));

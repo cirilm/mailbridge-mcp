@@ -140,12 +140,6 @@ function checkedAttachment(content: AttachmentContent, attachmentId: string, lim
 // Delivery
 // ---------------------------------------------------------------------------
 
-interface Delivery {
-  data: Record<string, unknown>;
-  /** Key of an object uploaded for this request, so a later failure can remove it. */
-  uploadedKey?: string;
-}
-
 interface Runtime {
   link: ResolvedLinkConfig | undefined;
   randomBytes: (size: number) => Uint8Array;
@@ -167,7 +161,31 @@ function describeFile(accountId: string, args: GetAttachmentArgs, file: CheckedA
   };
 }
 
-/** Uploads and presigns inside the request deadline. `onKey` is told the key before the upload starts. */
+/** What is known about the object of one request, so that it is removed once after the upload has finished. */
+interface UploadState {
+  key?: string;
+  /** The upload finished (successfully) at some point. */
+  uploaded: boolean;
+  /** A removal was issued after the upload had finished, so the object is already gone. */
+  removedAfterUpload: boolean;
+}
+
+/** Best-effort removal of an object whose link was never handed out. Never throws, never waits long. */
+async function removeUpload(link: ResolvedLinkConfig | undefined, state: UploadState): Promise<void> {
+  if (link?.storage.remove === undefined || state.key === undefined || state.removedAfterUpload) return;
+  state.removedAfterUpload = state.uploaded;
+  try {
+    await link.storage.remove(state.key, AbortSignal.timeout(CLEANUP_DEADLINE_MS));
+  } catch {
+    // The bucket's lifecycle rule is the backstop.
+  }
+}
+
+/**
+ * Uploads and presigns inside the request deadline. Nothing is uploaded once the request has ended, and
+ * nothing is signed after it: an upload that completes late removes its own object, even if the request's
+ * cleanup already ran before the upload finished.
+ */
 async function deliverLink(
   link: ResolvedLinkConfig,
   runtime: Runtime,
@@ -175,27 +193,27 @@ async function deliverLink(
   accountId: string,
   file: CheckedAttachment,
   signal: AbortSignal,
-  onKey: (key: string) => void,
+  state: UploadState,
 ): Promise<{ url: string; expiresAt: string }> {
+  if (signal.aborted) throw new AdapterError("provider_error");
   const key = attachmentObjectKey(link.keyPrefix, userId, accountId, runtime.randomBytes(32));
-  onKey(key);
+  state.key = key;
   try {
     await link.storage.put(key, file.bytes, signal);
+  } catch {
+    throw new StorageError();
+  }
+  state.uploaded = true;
+  if (signal.aborted) {
+    await removeUpload(link, state);
+    throw new AdapterError("provider_error");
+  }
+  try {
     const url = await link.storage.presignGet(key, link.ttlSeconds, signal);
     if (typeof url !== "string" || url.length > MAX_URL_CHARS || new URL(url).protocol !== "https:") throw new StorageError();
     return { url, expiresAt: new Date(runtime.now().getTime() + link.ttlSeconds * 1000).toISOString() };
   } catch {
     throw new StorageError();
-  }
-}
-
-/** Best-effort removal of an object whose link was never handed out. Never throws, never waits long. */
-async function discardUpload(link: ResolvedLinkConfig | undefined, key: string | undefined): Promise<void> {
-  if (link?.storage.remove === undefined || key === undefined) return;
-  try {
-    await link.storage.remove(key, AbortSignal.timeout(CLEANUP_DEADLINE_MS));
-  } catch {
-    // The bucket's lifecycle rule is the backstop.
   }
 }
 
@@ -234,7 +252,7 @@ async function getAttachment(
 
   let data: Record<string, unknown> | undefined;
   let failed: { code: ToolErrorCode; message: string } | undefined;
-  let uploadedKey: string | undefined;
+  const upload: UploadState = { uploaded: false, removedAfterUpload: false };
   try {
     data = await withDeadline(
       async (expired, signal) => {
@@ -243,6 +261,8 @@ async function getAttachment(
         const content = await deps
           .adapterFor(account.provider)
           .getAttachment(account, creds, parts.providerId, args.attachment_id, { signal, maxBytes: fetchLimit });
+        // An adapter that ignored the abort may resolve after the request ended: nothing more is done then.
+        if (expired()) throw new AdapterError("provider_error");
         const file = checkedAttachment(content, args.attachment_id, fetchLimit);
         const base = describeFile(account.accountId, args, file);
 
@@ -255,9 +275,7 @@ async function getAttachment(
           return { ...base, content_base64: Buffer.from(file.bytes).toString("base64") };
         }
         if (runtime.link === undefined) throw new AdapterError("not_implemented");
-        const link = await deliverLink(runtime.link, runtime, account.userId, account.accountId, file, signal, (key) => {
-          uploadedKey = key;
-        });
+        const link = await deliverLink(runtime.link, runtime, account.userId, account.accountId, file, signal, upload);
         return {
           ...base,
           download_url: link.url,
@@ -276,7 +294,7 @@ async function getAttachment(
 
   const result = failed === undefined ? `ok:${args.mode}` : `error:${failed.code}`;
   const audited = await writeAudit(ctx, [{ accountId: account.accountId, tool: "get_attachment", result }]);
-  if (!audited || failed !== undefined) await discardUpload(runtime.link, uploadedKey);
+  if (!audited || failed !== undefined) await removeUpload(runtime.link, upload);
   if (!audited) return internalError();
   return failed === undefined ? ok(data) : failure(failed.code, failed.message);
 }

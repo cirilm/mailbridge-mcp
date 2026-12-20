@@ -162,17 +162,20 @@ export function withDeadline<T>(
     }
     const controller = new AbortController();
     let late = false;
+    // The timer and the listener are released as soon as the request ends, whichever way, so work that
+    // never settles keeps neither of them alive.
+    const finish = (): void => {
+      clearTimeout(timer);
+      caller?.removeEventListener("abort", stop);
+    };
     const stop = (): void => {
       late = true;
+      finish();
       controller.abort();
       reject(new AdapterError("provider_error"));
     };
     const timer = setTimeout(stop, ms);
     caller?.addEventListener("abort", stop, { once: true });
-    const finish = (): void => {
-      clearTimeout(timer);
-      caller?.removeEventListener("abort", stop);
-    };
     work(() => late, controller.signal).then(
       (value) => {
         finish();

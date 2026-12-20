@@ -30,7 +30,7 @@ export interface S3AttachmentStorageConfig {
   accessKeyId: string;
   secretAccessKey: string;
   sessionToken?: string;
-  /** Full `https://` endpoint of an S3-compatible service. Default: `https://s3.<region>.amazonaws.com`. */
+  /** `https://` origin of an S3-compatible service, without a path (a path is rejected). Default: `https://s3.<region>.amazonaws.com`. */
   endpoint?: string;
   forcePathStyle?: boolean;
   /** Server-side encryption requested on upload. Omitted by default. */
@@ -56,7 +56,15 @@ function checkedEndpoint(config: S3AttachmentStorageConfig): string {
   } catch {
     throw invalid();
   }
-  if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
+  // Only an origin is accepted: a path would be dropped silently, so it is refused (a lone "/" is the root).
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    url.pathname !== "/"
+  ) {
     throw invalid();
   }
   return url.origin;

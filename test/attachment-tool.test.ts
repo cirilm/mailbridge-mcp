@@ -745,6 +745,109 @@ describe("link mode", () => {
     expect((await h2.call(base({ mode: "link" }))).data.error).toBe("storage_error");
   });
 
+  it("uploads and signs nothing when an adapter that ignored the abort resolves after the deadline", async () => {
+    const storage = fakeStorage();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Ignores its signal on purpose and answers only when released.
+    const h = await harness({
+      attachments: linked(storage),
+      deadlineMs: 30,
+      getAttachment: vi.fn<GetAttachmentFn>(async () => {
+        await gate;
+        return content("late");
+      }),
+    });
+    const r = await h.call(base({ mode: "link" }));
+    expect(r.data.error).toBe("provider_error");
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(storage.puts).toHaveLength(0);
+    expect(storage.presigned).toHaveLength(0);
+    expect(storage.removed).toHaveLength(0);
+    expect(h.audit()).toEqual(["acct1:get_attachment:error:provider_error"]);
+  });
+
+  it("uploads nothing when the caller cancelled while an adapter that ignores abort was still reading", async () => {
+    const storage = fakeStorage();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const h = await harness({
+      attachments: linked(storage),
+      getAttachment: vi.fn<GetAttachmentFn>(async () => {
+        started();
+        await gate;
+        return content("late");
+      }),
+    });
+    const controller = new AbortController();
+    const pending = h.call(base({ mode: "link" }), controller.signal);
+    await startedPromise;
+    controller.abort();
+    expect((await pending).isError).toBe(true);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(storage.puts).toHaveLength(0);
+    expect(storage.presigned).toHaveLength(0);
+  });
+
+  it.each(["deadline", "caller"] as const)(
+    "signs nothing and removes the object again when an upload completes after the %s ended the request",
+    async (how) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let started!: () => void;
+      const startedPromise = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const storage = fakeStorage({
+        async put(key, bytes) {
+          started();
+          await gate; // ignores the abort and lands late
+          storage.puts.push({ key, bytes: Uint8Array.from(bytes), signal: undefined });
+        },
+      });
+      const h = await harness({ attachments: linked(storage), deadlineMs: how === "deadline" ? 30 : 5000 });
+      const controller = new AbortController();
+      const pending = h.call(base({ mode: "link" }), controller.signal);
+      await startedPromise;
+      if (how === "caller") controller.abort();
+      expect((await pending).isError).toBe(true);
+      // The request's own cleanup runs before the upload has finished.
+      await vi.waitFor(() => expect(storage.removed).toHaveLength(1));
+      expect(storage.puts).toHaveLength(0);
+
+      release();
+      await vi.waitFor(() => expect(storage.removed).toHaveLength(2));
+      expect(storage.puts).toHaveLength(1);
+      expect(storage.removed[1]).toBe(storage.puts[0]?.key);
+      expect(storage.removed[0]).toBe(storage.removed[1]);
+      expect(storage.presigned).toHaveLength(0);
+    },
+  );
+
+  it("removes an object exactly once on an ordinary failure after the upload", async () => {
+    const storage = fakeStorage({
+      async presignGet() {
+        throw new Error("sign failed");
+      },
+    });
+    const h = await harness({ attachments: linked(storage) });
+    await h.call(base({ mode: "link" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(storage.removed).toEqual([storage.puts[0]?.key]);
+  });
+
   it("passes the request signal to the upload so the deadline cancels it", async () => {
     let putSignal: AbortSignal | undefined;
     const storage = fakeStorage({
