@@ -56,6 +56,13 @@ describe("attachment links are closed by default", () => {
     expect(attachmentLinkSettings(config)).toBeUndefined();
   });
 
+  it.each(["1", "yes", "TRUE", "maybe"])("ignores the invalid leftover S3_FORCE_PATH_STYLE %j while disabled", (value) => {
+    for (const flag of [undefined, "false"]) {
+      const config = loadConfig({ ...BASE, ...S3, S3_FORCE_PATH_STYLE: value, ATTACHMENT_LINKS_ENABLED: flag ?? "" });
+      expect(attachmentLinkSettings(config)).toBeUndefined();
+    }
+  });
+
   it.each(["1", "yes", "TRUE", "True", "on", " true"])("refuses to start on the ambiguous flag %j instead of guessing", (value) => {
     expect(message({ ATTACHMENT_LINKS_ENABLED: value })).toContain("ATTACHMENT_LINKS_ENABLED");
   });
@@ -134,8 +141,15 @@ describe("enabled attachment links", () => {
     expect(message({ ...S3, ATTACHMENT_LINK_TTL_SECONDS: ttl })).toContain("ATTACHMENT_LINK_TTL_SECONDS");
   });
 
-  it("rejects an ambiguous path-style flag", () => {
-    expect(message({ ...S3, S3_FORCE_PATH_STYLE: "1" })).toContain("S3_FORCE_PATH_STYLE");
+  it.each(["1", "yes", "TRUE", " true", "maybe"])("rejects the ambiguous path-style flag %j when enabled", (value) => {
+    const text = message({ ...S3, S3_FORCE_PATH_STYLE: value });
+    expect(text).toContain("S3_FORCE_PATH_STYLE");
+    if (value === "maybe") expect(text).not.toContain("maybe");
+  });
+
+  it("accepts an explicit false and an empty path-style value when enabled", () => {
+    expect(attachmentLinkSettings(loadConfig({ ...BASE, ...S3, S3_FORCE_PATH_STYLE: "false" }))?.forcePathStyle).toBe(false);
+    expect(attachmentLinkSettings(loadConfig({ ...BASE, ...S3, S3_FORCE_PATH_STYLE: "" }))?.forcePathStyle).toBe(false);
   });
 
   it("never puts a configured value in any error", () => {

@@ -32,8 +32,8 @@ const Env = z.object({
   S3_REGION: z.preprocess(unsetIfEmpty, z.string().optional()),
   S3_ACCESS_KEY: z.preprocess(unsetIfEmpty, z.string().optional()),
   S3_SECRET_KEY: z.preprocess(unsetIfEmpty, z.string().optional()),
-  /** `true` for services that address buckets by path (for example many self-hosted S3 services). Default `false`. */
-  S3_FORCE_PATH_STYLE: z.preprocess(unsetIfEmpty, z.enum(["true", "false"]).optional()),
+  /** `true` for services that address buckets by path (for example many self-hosted S3 services). Default `false`. Checked only while links are enabled. */
+  S3_FORCE_PATH_STYLE: z.preprocess(unsetIfEmpty, z.string().optional()),
   M365_CLIENT_ID: z.string().optional(),
   M365_CLIENT_SECRET: z.string().optional(),
   GOOGLE_CLIENT_ID: z.string().optional(),
@@ -112,13 +112,18 @@ export function attachmentLinkSettings(env: AttachmentLinkEnv): S3LinkSettings |
     throw new ConfigError(`ATTACHMENT_LINK_TTL_SECONDS must be an integer from 1 to ${MAX_LINK_TTL_SECONDS}`);
   }
 
+  const pathStyle = env.S3_FORCE_PATH_STYLE;
+  if (pathStyle !== undefined && pathStyle !== "true" && pathStyle !== "false") {
+    throw new ConfigError("S3_FORCE_PATH_STYLE must be true or false");
+  }
+
   return {
     endpoint: url.origin,
     bucket: env.S3_BUCKET ?? "",
     region: env.S3_REGION ?? "",
     accessKeyId: env.S3_ACCESS_KEY ?? "",
     secretAccessKey: env.S3_SECRET_KEY ?? "",
-    forcePathStyle: env.S3_FORCE_PATH_STYLE === "true",
+    forcePathStyle: pathStyle === "true",
     ttlSeconds,
   };
 }

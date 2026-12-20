@@ -38,15 +38,16 @@ Requirements: Node.js 22+, a dedicated PostgreSQL database and a dedicated Redis
 
 ```bash
 git clone <repo-url> mailbridge-mcp && cd mailbridge-mcp
-cp .env.example .env            # fill in PUBLIC_URL, MASTER_KEY, DATABASE_URL, REDIS_URL and the OAuth app IDs
+cp .env.example .env            # fill in MASTER_KEY, DATABASE_URL, REDIS_URL and the OAuth app IDs (all untracked)
 npm ci
 ```
 
 - **PostgreSQL and Redis/Valkey.** Give MailBridge its own database, its own database user and its own Redis/Valkey
   (or at least its own Redis user and database number). Do not share them with another application: the Redis holds
   one-time OAuth state and refresh locks, and PostgreSQL holds the encrypted credentials. `docker-compose.yml` contains
-  a `postgres` and a `valkey` service with throwaway development passwords for local use only; use your own passwords
-  anywhere else. Keep both ports on localhost or an internal network.
+  a `postgres` and a `valkey` service with throwaway development passwords for local use only (the compose `app` service
+  sets its own `DATABASE_URL` and `REDIS_URL`); when you run the app outside compose, write your own `DATABASE_URL` and
+  `REDIS_URL` into `.env`. Use your own passwords anywhere else. Keep both ports on localhost or an internal network.
 - **Master key.** `openssl rand -base64 32`. Put it in `.env` only. Losing it makes every stored credential unreadable.
 - **Environment.** The scripts read the process environment, not `.env`. Load it with Node's flag, for example
   `npx tsx --env-file=.env src/db/migrate.ts` and `npx tsx --env-file=.env src/index.ts` (or `node --env-file=.env dist/index.js`
@@ -58,12 +59,17 @@ npm ci
 
 MCP clients and the onboarding endpoints authenticate with a static bearer token. Tokens are stored as SHA-256 hashes in
 `mcp_tokens`; there is no CLI to create one yet, so an operator adds a user and a token row by hand in the dedicated
-database. Generate the token locally, store only its hash, and keep the token itself in a password manager:
+database. Generate a random 64-character hex token in your password manager and keep it only there; MailBridge stores
+the hash. Compute the hash with a hidden prompt so the token is never displayed, never an argument and never in your
+history (`printf` is a shell built-in, so the token does not appear in a process list). Only the hash is printed:
 
 ```bash
-# First line: the token (copy it into a password manager, then clear your scrollback). Second line: its hash.
-openssl rand -hex 32 | tee /dev/tty | tr -d '\n' | shasum -a 256 | cut -d' ' -f1   # sha256sum on Linux
+read -rs TOKEN                                        # paste the token; nothing is echoed
+printf '%s' "$TOKEN" | shasum -a 256 | cut -d' ' -f1   # prints ONLY the hash (sha256sum on Linux)
+unset TOKEN
 ```
+
+Insert the printed hash (do not run these statements with the token itself):
 
 ```sql
 INSERT INTO users(user_id, email) VALUES ('user-1', 'you@example.com');

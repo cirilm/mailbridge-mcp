@@ -88,7 +88,7 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
 | Area | Current limitation | Next step |
 | --- | --- | --- |
 | Onboarding | Implemented and tested only with fakes. MCP tokens are created by hand in SQL; there is no token CLI. | Connect a Microsoft 365 and a Gmail test mailbox, test renewal, reconnect and revocation. |
-| Live verification | Nothing has run against Gmail, Microsoft Graph, PostgreSQL or a real MCP client. | Run the read path against a test mailbox for each provider and compare with the synthetic tests. |
+| Live verification | Nothing has run against Gmail, Microsoft Graph, PostgreSQL, Redis or a real bucket. The SDK MCP client has only talked to this server over loopback, with synthetic collaborators. | Run the read path against a test mailbox for each provider and compare with the synthetic tests. |
 | Search and retrieval | Gmail search metadata is heuristic (see above). IMAP has no read path. Gmail shared mailboxes are not supported. | Confirm the heuristics live, then add IMAP and shared Gmail access. |
 | Attachments | Link mode has only run against a fake S3 transport. The bundled MinIO is plain HTTP and cannot be used (HTTPS endpoint required). No OCR or hash cache. | Verify a real bucket with a lifecycle rule and a minimal-permission key. |
 | Drafts | `create_draft` accepts attachments but omits them from the adapter input. | Pass attachments through or reject unsupported inputs explicitly before enabling drafts. |
@@ -105,7 +105,7 @@ search results, open a message and retrieve an attachment, and compare with the 
 
 CI has not run on this revision.
 
-Locally, `npm run typecheck`, the full `npm test` suite (847 tests in 18 files) and `npm run build` pass. The
+Locally, `npm run typecheck`, the full `npm test` suite (856 tests in 18 files) and `npm run build` pass. The
 [wiring tests](test/app-wiring.test.ts) start the real application on a loopback port and drive it with a real MCP
 client: authenticated OAuth start, launch and callback for Gmail and Microsoft 365, token refresh, a real tool call
 through the real adapters, attachment links through the real S3 storage factory over a fake transport, closed defaults

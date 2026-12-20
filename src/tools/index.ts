@@ -109,7 +109,7 @@ export function registerTools(server: McpServer, ctx: ToolContext, deps: ToolDep
       };
       const decision = checkDraft(input);
       if (!decision.allowed) return fail(decision.code, decision.reason);
-      const draft = await deps.adapterFor(account.provider).createDraft(account, await ctx.credentialsFor(account), input);
+      const draft = await adapterFor(account.provider).createDraft(account, await ctx.credentialsFor(account), input);
       await ctx.audit({ accountId: account.accountId, tool: "create_draft", result: "ok", recipients: args.to.map((a) => a.email) });
       return json({ draft_id: draft.draftId, account_id: account.accountId, send_policy: account.sendPolicy });
     },
