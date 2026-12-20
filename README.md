@@ -32,9 +32,8 @@ See [docs/architecture.md](docs/architecture.md) for the full design and [docs/t
 
 Requirements: Node.js 22+, a dedicated PostgreSQL database and a dedicated Redis/Valkey for MailBridge.
 
-> Status: the read path (OAuth onboarding, token refresh, search, `get_message`, `get_attachment`) is implemented and
-> tested only with synthetic data. **Nothing has been run against a live mailbox, provider, database or bucket.** Treat
-> everything below as untested against the real services.
+> The read path passed [local service verification](STATUS.md#local-service-verification) with PostgreSQL,
+> Valkey and HTTPS S3-compatible storage. Gmail and Microsoft 365 responses were simulated.
 
 ```bash
 git clone <repo-url> mailbridge-mcp && cd mailbridge-mcp
@@ -174,8 +173,7 @@ bucket: treat the bucket with the same care as the mailbox.
 
 ### Known limitations
 
-- No live test has been run: no provider, mailbox, database, Redis or bucket. Provider behaviour described here comes
-  from provider documentation and synthetic tests.
+- Browser consent and mailbox operations still need verification against live Gmail and Microsoft 365 accounts.
 - Read-only: no drafts, no sending, no write scope is requested. Growing into P1 needs new consents.
 - One own mailbox per onboarding; no shared mailboxes through onboarding, IMAP has no read path.
 - Static bearer tokens (no OAuth 2.1 for MCP clients yet) and no token-management CLI.

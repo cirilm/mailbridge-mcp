@@ -4,8 +4,8 @@ Updated 20 December 2026 (v0.1.0).
 
 **Early development.** The P0 read path is implemented end to end in code: own-mailbox OAuth onboarding and token
 refresh for Gmail and Microsoft 365, `search_messages`, `get_message` and `get_attachment`, wired into one server.
-Everything has been exercised **only with synthetic data**: a synthetic `fetch`, an in-memory Redis and PostgreSQL and a
-fake S3 transport. Nothing has been run against a live mailbox, a real provider API, a real database, Redis or bucket.
+Local verification passed with PostgreSQL, Valkey and an HTTPS S3-compatible bucket using synthetic mail.
+**Live Gmail and Microsoft 365 verification is pending.**
 No provider can create a draft or send a message. MailBridge is not ready for production.
 
 ## What works in the code
@@ -79,18 +79,17 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
 - Onboarding connects own mailboxes only, read-only: no shared mailboxes (Microsoft `Mail.Read.Shared` is not requested),
   and no write scope until drafts and sending (P1) are built, which needs a new consent per mailbox.
 - IMAP has no read path and returns `not_implemented`.
-- **No live tests.** All tests use synthetic data and a synthetic `fetch`. Provider behavior that cannot be
-  confirmed that way (for example the exact `after:`/`before:` boundary Gmail applies, `$search` ranking and
-  Graph's paging) is unverified against the real services.
+- **Provider responses were simulated.** Gmail date boundaries, Graph search ranking and paging,
+  and browser consent still need testing with real accounts.
 
 ## Open work
 
 | Area | Current limitation | Next step |
 | --- | --- | --- |
-| Onboarding | Implemented and tested only with fakes. MCP tokens are created by hand in SQL; there is no token CLI. | Connect a Microsoft 365 and a Gmail test mailbox, test renewal, reconnect and revocation. |
-| Live verification | Nothing has run against Gmail, Microsoft Graph, PostgreSQL, Redis or a real bucket. The SDK MCP client has only talked to this server over loopback, with synthetic collaborators. | Run the read path against a test mailbox for each provider and compare with the synthetic tests. |
+| Onboarding | The database and lock checks passed with simulated provider responses. Operators provision MCP tokens in SQL. | Verify browser consent, refresh, reconnect and revocation with each provider. |
+| Live verification | The SDK client reached MailBridge over loopback. Gmail and Graph responses came from fixtures. | Page through a dedicated test mailbox on each provider, open a message and retrieve a known attachment. |
 | Search and retrieval | Gmail search metadata is heuristic (see above). IMAP has no read path. Gmail shared mailboxes are not supported. | Confirm the heuristics live, then add IMAP and shared Gmail access. |
-| Attachments | Link mode has only run against a fake S3 transport. The bundled MinIO is plain HTTP and cannot be used (HTTPS endpoint required). No OCR or hash cache. | Verify a real bucket with a lifecycle rule and a minimal-permission key. |
+| Attachments | Local HTTPS storage passed. Link expiry was observed. Automatic object expiry was not observed. | Verify lifecycle deletion and prefix-specific permissions on the intended storage service. |
 | Drafts | `create_draft` accepts attachments but omits them from the adapter input. | Pass attachments through or reject unsupported inputs explicitly before enabling drafts. |
 | Sending | Telegram approval is an [interface](src/telegram/approval.ts) only. | Implement single-use approval, recheck draft contents and enforce rate limits before sending. |
 | Local setup | The migration and development scripts read the process environment, not `.env`. The README loads it with `tsx --env-file=.env`. | Add it to the npm scripts. |
@@ -103,7 +102,25 @@ search results, open a message and retrieve an attachment, and compare with the 
 
 ## Verification
 
-CI has not run on this revision.
+### Local service verification
+
+On 20 December 2026, revision `2f2c319` passed a separate loopback check with the MCP SDK client,
+PostgreSQL 17.4, Valkey 8.1.3 and SeaweedFS 4.58. Only the external mail and identity APIs were simulated.
+
+- The schema migration ran once across two invocations. Account and audit rows persisted across a database restart.
+- Two server instances shared the same disposable database and Valkey service. Each onboarding flow started
+  on one instance and completed on the other. Three concurrent searches across both instances caused one
+  refresh per account. The application stored encrypted credentials and released the Valkey locks.
+- A simulated Gmail `invalid_grant` persisted `reauth_required`. Reconnecting preserved the account ID,
+  default selection and draft-only policy. Stale writes failed, a rejected update rolled back and search
+  resumed. Revoking the MCP token prevented further lookup.
+- Text and base64 matched the test file. A bucket-scoped key could upload and sign a download but could
+  not list objects. The unsigned request and expired link returned HTTP 403. The valid link returned the
+  original bytes. The one-day lifecycle rule survived a storage restart. Test objects were deleted explicitly.
+
+### Automated checks
+
+[CI passed on `2f2c319`](https://github.com/cirilm/mailbridge-mcp/actions/runs/50670908906).
 
 Locally, `npm run typecheck`, the full `npm test` suite (856 tests in 18 files) and `npm run build` pass. The
 [wiring tests](test/app-wiring.test.ts) start the real application on a loopback port and drive it with a real MCP
@@ -112,4 +129,4 @@ through the real adapters, attachment links through the real S3 storage factory 
 (including leftover S3 settings), invalid and incomplete settings, status and provider/ownership mismatches, reconnect
 after `invalid_grant`, user isolation and log hygiene. [Config](test/config.test.ts), [refresh](test/oauth-refresh.test.ts),
 [integration](test/integration.test.ts), [tool](test/tools.test.ts) and adapter tests cover the layers below. Only
-loopback sockets are used. No live mailbox, provider API, database, Redis, bucket or Telegram bot was exercised.
+loopback sockets are used in the automated suite. The service checks above ran separately.
