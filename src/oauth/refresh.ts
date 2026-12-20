@@ -2,9 +2,16 @@
  * `credentialsFor` with token refresh.
  *
  * - Records that are not OAuth records (access token only, IMAP) are returned exactly as before.
+ * - An OAuth record is handed out only for the account it belongs to: the stored record's provider must equal
+ *   the persisted and the passed account's provider, and the account must be an own mailbox of this user.
+ *   Anything else fails closed (`Credentials invalid`) before any token is returned or any request is made.
+ * - The account's status is read from the database on every call (never taken from the caller's copy, which
+ *   may be stale): `reauth_required` fails with `auth_expired` while the stored credentials are unchanged, and
+ *   a reconnect that replaced them is picked up instead.
  * - An OAuth record with a still-valid access token is answered without any provider call.
  * - Otherwise one process at a time refreshes per account, holding a Redis lock (owner-checked release).
  *   Waiters poll within a bounded time and re-read the stored credentials, using the winner's result.
+ *   After taking the lock the credentials and the status are read again.
  * - The refreshed credentials are written with a compare-and-swap on the exact encrypted blob that was
  *   read (user and account scoped) BEFORE the new access token is used. If the swap loses, a reconnect
  *   or another refresh got there first: the result is discarded and the row is read again.
@@ -36,7 +43,7 @@ export const REFRESH_WAIT_MS = 12_000;
 export const REFRESH_POLL_MS = 250;
 
 export interface CredentialServiceDeps {
-  store: Pick<Store, "getEncryptedCredentials" | "replaceCredentials" | "markReauthRequired">;
+  store: Pick<Store, "getAccount" | "getEncryptedCredentials" | "replaceCredentials" | "markReauthRequired">;
   redis: RedisLike;
   masterKey: Buffer;
   clients: Readonly<Partial<Record<OAuthProvider, OAuthClient>>>;
@@ -79,9 +86,17 @@ export class CredentialService {
         }
         return plain as AdapterCredentials;
       }
+
+      // Read after the credentials: if a reconnect lands in between, the credentials are re-read below
+      // before a `reauth_required` status read here is believed.
+      const row = await this.persisted(userId, account, secret);
+      if (row.status === "reauth_required") {
+        // A reconnect writes the new credentials and status `ok` together. Credentials that are still the ones
+        // read above mean the status belongs to them; otherwise it is stale and everything is read again.
+        if ((await this.deps.store.getEncryptedCredentials(userId, account.accountId)) !== blob) continue;
+        throw new AdapterError("auth_expired");
+      }
       if (secret.expiresAt - this.now() > EXPIRY_SKEW_MS) return { accessToken: secret.accessToken };
-      // A refresh token the provider already rejected is not tried again until the user reconnects.
-      if (account.status === "reauth_required") throw new AdapterError("auth_expired");
       if (this.now() >= giveUpAt) throw new AdapterError("provider_error");
 
       const owner = randomBytes(16).toString("hex");
@@ -96,15 +111,37 @@ export class CredentialService {
         continue;
       }
       try {
-        // Another process may have refreshed between our read and our lock.
+        // Another process may have refreshed or reconnected between our read and our lock: look again at the
+        // status and the credentials before using the refresh token.
+        const fresh = await this.persisted(userId, account, secret);
         const current = await this.deps.store.getEncryptedCredentials(userId, account.accountId);
         if (current !== blob) continue;
+        if (fresh.status === "reauth_required") throw new AdapterError("auth_expired");
         const outcome = await this.refresh(userId, account, blob, secret);
         if (outcome.kind === "done") return outcome.credentials;
       } finally {
         await this.deps.redis.delIfEquals(lockKey, owner).catch(() => undefined);
       }
     }
+  }
+
+  /**
+   * The account as stored now, checked against the OAuth record and the caller's copy. A record is only ever
+   * used for the own mailbox of the same provider and user it was onboarded for; any disagreement fails closed.
+   */
+  private async persisted(userId: string, account: Account, secret: OAuthSecret): Promise<Account> {
+    const row = await this.deps.store.getAccount(userId, account.accountId);
+    if (row === null) throw new Error("Credentials missing");
+    const consistent =
+      row.accountId === account.accountId &&
+      row.userId === userId &&
+      account.userId === userId &&
+      row.provider === secret.provider &&
+      account.provider === secret.provider &&
+      row.mailboxType === "own" &&
+      account.mailboxType === "own";
+    if (!consistent) throw new Error("Credentials invalid");
+    return row;
   }
 
   private async refresh(userId: string, account: Account, blob: string, secret: OAuthSecret): Promise<Refreshed> {

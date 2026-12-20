@@ -16,7 +16,12 @@ export interface OAuthServiceDeps {
   >;
   store: Pick<
     Store,
-    "userForToken" | "connectOAuthAccount" | "getEncryptedCredentials" | "replaceCredentials" | "markReauthRequired"
+    | "userForToken"
+    | "connectOAuthAccount"
+    | "getAccount"
+    | "getEncryptedCredentials"
+    | "replaceCredentials"
+    | "markReauthRequired"
   >;
   redis: RedisLike;
   masterKey: Buffer;

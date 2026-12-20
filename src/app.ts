@@ -1,0 +1,224 @@
+/**
+ * The HTTP application: `/healthz`, the stateless MCP endpoint and the OAuth routes, wired from injected
+ * collaborators. Importing this module has no side effects; nothing listens, connects or reads the environment
+ * until the caller does (`src/index.ts` for production, the integration tests with fakes).
+ *
+ * Attachment download links are off unless the validated configuration explicitly enables them
+ * (`ATTACHMENT_LINKS_ENABLED=true`, see `attachmentLinkSettings`). The link storage is never injected from
+ * outside except through `createStorage`, which is only called for validated, explicit settings, so no caller
+ * can enable link mode by accident.
+ *
+ * Nothing is logged except fixed messages and counters: no error objects, URLs, tokens or mail content.
+ */
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { adapterFor as defaultAdapterFor } from "./adapters/index.js";
+import { GmailAdapter } from "./adapters/gmail.js";
+import { ImapAdapter } from "./adapters/imap.js";
+import { M365Adapter } from "./adapters/m365.js";
+import type { FetchFn } from "./adapters/read.js";
+import type { MailAdapter, Provider } from "./adapters/types.js";
+import { createS3AttachmentStorage } from "./attachments/s3.js";
+import { resolveLinkConfig, type AttachmentLinkConfig, type AttachmentStorage } from "./attachments/storage.js";
+import { attachmentLinkSettings, type Config, type S3LinkSettings } from "./config.js";
+import type { Store } from "./db/store.js";
+import { createOAuthService } from "./oauth/service.js";
+import type { RedisLike } from "./oauth/types.js";
+import type { ToolContext, ToolDeps } from "./tools/index.js";
+import { createMailbridgeServer } from "./tools/server.js";
+import type { AttachmentToolOptions } from "./tools/attachment.js";
+
+/** The database operations the application uses. `Store` in production, a fake in tests. */
+export type AppStore = Pick<
+  Store,
+  | "userForToken"
+  | "listAccounts"
+  | "getAccount"
+  | "getEncryptedCredentials"
+  | "replaceCredentials"
+  | "markReauthRequired"
+  | "connectOAuthAccount"
+  | "audit"
+>;
+
+export interface AppLog {
+  warn(fields: Record<string, unknown>, msg: string): void;
+  error(fields: Record<string, unknown>, msg: string): void;
+}
+
+export type AppConfig = Pick<
+  Config,
+  | "PUBLIC_URL"
+  | "M365_CLIENT_ID"
+  | "M365_CLIENT_SECRET"
+  | "GOOGLE_CLIENT_ID"
+  | "GOOGLE_CLIENT_SECRET"
+  | "ATTACHMENT_LINKS_ENABLED"
+  | "ATTACHMENT_LINK_TTL_SECONDS"
+  | "S3_ENDPOINT"
+  | "S3_BUCKET"
+  | "S3_REGION"
+  | "S3_ACCESS_KEY"
+  | "S3_SECRET_KEY"
+  | "S3_FORCE_PATH_STYLE"
+>;
+
+export interface AppDeps {
+  config: AppConfig;
+  store: AppStore;
+  redis: RedisLike;
+  masterKey: Buffer;
+  log: AppLog;
+  /** Network for the provider APIs (OAuth token endpoints, Gmail, Graph). Default: the global `fetch`. */
+  fetchImpl?: FetchFn;
+  /** Replaces the adapters entirely (unit tests of the wiring). Default: Gmail, Graph and IMAP adapters over `fetchImpl`. */
+  adapterFor?: ToolDeps["adapterFor"];
+  /** Tool settings other than the link storage, which only the configuration can enable. */
+  tools?: Omit<ToolDeps, "adapterFor" | "attachments"> & { attachments?: Omit<AttachmentToolOptions, "link"> };
+  /** Builds the link storage from validated, explicit settings. Default: the S3 storage factory. Tests inject a fake transport. */
+  createStorage?: (settings: S3LinkSettings) => AttachmentStorage;
+}
+
+export interface MailbridgeApp {
+  /** Not listening yet: call `listen`. */
+  server: Server;
+  /** True when attachment download links were explicitly enabled. */
+  attachmentLinks: boolean;
+}
+
+function defaultCreateStorage(settings: S3LinkSettings): AttachmentStorage {
+  return createS3AttachmentStorage({
+    bucket: settings.bucket,
+    region: settings.region,
+    endpoint: settings.endpoint,
+    accessKeyId: settings.accessKeyId,
+    secretAccessKey: settings.secretAccessKey,
+    forcePathStyle: settings.forcePathStyle,
+  });
+}
+
+/** The link configuration, or undefined while links are disabled. Throws a sanitized error for enabled but unusable settings. */
+function linkConfigFor(deps: AppDeps): AttachmentLinkConfig | undefined {
+  const settings = attachmentLinkSettings(deps.config);
+  if (settings === undefined) return undefined;
+  let storage: AttachmentStorage;
+  try {
+    storage = (deps.createStorage ?? defaultCreateStorage)(settings);
+  } catch {
+    throw new Error("Invalid attachment link configuration: S3_BUCKET, S3_REGION, S3_ACCESS_KEY or S3_SECRET_KEY is not valid");
+  }
+  const link: AttachmentLinkConfig = { storage, ttlSeconds: settings.ttlSeconds };
+  // Tools are registered per request, so check now: a bad link configuration must stop the start, not a request.
+  resolveLinkConfig(link);
+  return link;
+}
+
+function adaptersOver(fetchImpl: FetchFn | undefined): ToolDeps["adapterFor"] {
+  if (fetchImpl === undefined) return defaultAdapterFor;
+  const adapters: Record<Provider, MailAdapter> = {
+    gmail: new GmailAdapter({ fetchImpl }),
+    m365: new M365Adapter({ fetchImpl }),
+    imap: new ImapAdapter(),
+  };
+  return (provider) => adapters[provider];
+}
+
+async function readJson(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > 10 * 1024 * 1024) throw new Error("Request too large");
+    chunks.push(chunk as Buffer);
+  }
+  return chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined;
+}
+
+/** Wires everything and returns an HTTP server that is not yet listening. Throws a sanitized error for invalid settings. */
+export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
+  const link = linkConfigFor(deps);
+  const adapterFor = deps.adapterFor ?? adaptersOver(deps.fetchImpl);
+  const toolDeps: ToolDeps = {
+    ...deps.tools,
+    adapterFor,
+    ...(link === undefined && deps.tools?.attachments === undefined
+      ? {}
+      : { attachments: { ...deps.tools?.attachments, ...(link === undefined ? {} : { link }) } }),
+  };
+
+  const oauth = createOAuthService({
+    config: deps.config,
+    store: deps.store,
+    redis: deps.redis,
+    masterKey: deps.masterKey,
+    log: deps.log,
+    ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
+  });
+
+  function contextFor(userId: string): ToolContext {
+    return {
+      userId,
+      listAccounts: () => deps.store.listAccounts(userId),
+      getAccount: (id) => deps.store.getAccount(userId, id),
+      // Onboarded OAuth accounts get a refreshed access token (Redis lock + compare-and-swap);
+      // access-token-only and IMAP records are returned as stored.
+      credentialsFor: (account) => oauth.credentials.credentialsFor(userId, account),
+      audit: (e) => deps.store.audit({ userId, ...e }),
+    };
+  }
+
+  async function handleMcp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // TODO(P3): replace static bearer tokens with OAuth 2.1 (MCP authorization spec).
+    const auth = req.headers.authorization ?? "";
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    const userId = bearer ? await deps.store.userForToken(bearer) : null;
+    if (!userId) {
+      res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end();
+      return;
+    }
+
+    const server = createMailbridgeServer(contextFor(userId), toolDeps);
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined }); // stateless
+    res.on("close", () => {
+      void transport.close();
+      void server.close();
+    });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.method === "POST" ? await readJson(req) : undefined);
+  }
+
+  const server = createServer((req, res) => {
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", deps.config.PUBLIC_URL);
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
+    if (url.pathname === "/healthz") {
+      res.writeHead(200, { "content-type": "text/plain" }).end("ok");
+      return;
+    }
+    if (url.pathname === "/mcp") {
+      handleMcp(req, res).catch(() => {
+        deps.log.error({}, "mcp request failed");
+        if (!res.headersSent) res.writeHead(500).end();
+      });
+      return;
+    }
+    if (url.pathname.startsWith("/oauth/")) {
+      oauth
+        .handle(req, res)
+        .then((handled) => {
+          if (!handled && !res.headersSent) res.writeHead(404).end();
+        })
+        .catch(() => {
+          if (!res.headersSent) res.writeHead(500).end();
+        });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  return { server, attachmentLinks: link !== undefined };
+}

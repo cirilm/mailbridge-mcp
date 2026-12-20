@@ -19,8 +19,11 @@ import {
 
 /**
  * Microsoft 365 adapter (Microsoft Graph).
- * Auth: @azure/msal-node, delegated scopes Mail.ReadWrite, Mail.Send, offline_access
- * (+ Mail.ReadWrite.Shared, Mail.Send.Shared for shared mailboxes).
+ * Scopes: onboarding (src/oauth) requests only the delegated scopes `Mail.Read`, `User.Read` and `offline_access`, for the
+ * connecting user's own mailbox. That is all the read path needs. Shared mailboxes would additionally need
+ * `Mail.Read.Shared`, which onboarding does not request, so a shared mailbox is only readable with an access token
+ * provisioned beforehand. Drafts and sending (P1) will need `Mail.ReadWrite` / `Mail.Send`: a new consent.
+ * Tokens: the adapter only receives an access token; refresh happens in `CredentialService` (src/oauth/refresh.ts).
  * Shared mailboxes are addressed as /users/{address}/... instead of /me/...
  * Attachments > 3 MB must use createUploadSession.
  *

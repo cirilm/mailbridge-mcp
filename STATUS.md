@@ -2,21 +2,37 @@
 
 Updated 20 December 2026 (v0.1.0).
 
-**Early development.** `search_messages` and `get_message` work end to end against the Gmail and Microsoft 365
-(Graph) read adapters, but only with synthetic data and only for an account whose **access token was provisioned
-beforehand**. Nothing has been run against a live mailbox or a real provider API. No provider can connect a new
-mailbox, refresh a token, download an attachment, create a draft or send a message. MailBridge is not ready for
-production.
+**Early development.** The P0 read path is implemented end to end in code: own-mailbox OAuth onboarding and token
+refresh for Gmail and Microsoft 365, `search_messages`, `get_message` and `get_attachment`, wired into one server.
+Everything has been exercised **only with synthetic data**: a synthetic `fetch`, an in-memory Redis and PostgreSQL and a
+fake S3 transport. Nothing has been run against a live mailbox, a real provider API, a real database, Redis or bucket.
+No provider can create a draft or send a message. MailBridge is not ready for production.
 
 ## What works in the code
 
-- The [HTTP server](src/index.ts) exposes `/healthz` and a stateless `/mcp` endpoint with bearer-token
-  authentication.
+- The [HTTP application](src/app.ts) exposes `/healthz`, a stateless `/mcp` endpoint with bearer-token
+  authentication and the `/oauth/*` onboarding routes. It is built from injected collaborators and has no import side
+  effects; [src/index.ts](src/index.ts) is the only entry point (environment, connections, listen). Each request builds its
+  MCP server with `createMailbridgeServer`. Start-up errors are sanitized (they name settings, never values) and no
+  error object is logged.
+- **OAuth onboarding** ([src/oauth](src/oauth)): `POST /oauth/{gmail|m365}/start` (bearer), one-time launch URL, binding
+  cookie, PKCE, callback, identity from provider APIs, own mailbox only, **read-only scopes** (`gmail.readonly`; `Mail.Read`,
+  `User.Read`, `offline_access`), Microsoft tenant GUID required. A reconnect keeps the account and is accepted only for
+  the same provider, own mailbox and immutable subject.
+- **Token refresh** ([refresh.ts](src/oauth/refresh.ts)): Redis lock, compare-and-swap persistence before use, `invalid_grant`
+  marks `reauth_required`. An OAuth record is used only for the own mailbox of the provider it belongs to (provider,
+  user and mailbox type are checked before a token is returned, otherwise it fails closed). The account status is read
+  from the database on every call and again after the lock, so a stale `reauth_required` copy neither blocks a reconnected
+  account nor lets a rejected refresh token be tried again. Legacy access-token-only and IMAP records are unchanged.
+- **Attachment links are opt-in** (`ATTACHMENT_LINKS_ENABLED=true`, explicit HTTPS endpoint, bucket, region and credentials,
+  lifetime at most 900 seconds, no ambient AWS configuration, no R2). Disabled otherwise, whatever else is in the
+  environment; invalid or incomplete settings stop the start.
 - The [store](src/db/store.ts) supports user-scoped account and credential lookups and audit writes.
   [Credential encryption](src/crypto/credentials.ts) binds each encrypted record to its account.
 - The [tool registry](src/tools/index.ts) defines six tools. `list_accounts` needs no provider.
   `search_messages` and `get_message` ([read tools](src/tools/read.ts)) read through the
-  [shared read contract](src/adapters/read.ts). The other three tools are not usable yet (see Open work).
+  [shared read contract](src/adapters/read.ts). [`get_attachment`](src/tools/attachment.ts) returns bounded text,
+  base64, or (when enabled) a presigned link. `create_draft` and `send_draft` are not usable yet (see Open work).
   Behavior is described in [docs/tools.md](docs/tools.md#reading-mail).
 - **Gmail** ([adapter](src/adapters/gmail.ts)): REST over `fetch` with the stored access token. Search lists message
   IDs, then fetches metadata for each (at most 5 requests at a time). `get_message` reads `format=full` and returns
@@ -42,8 +58,10 @@ production.
 
 ## Limits of the read path
 
-- **Credentials:** the adapters use the `accessToken` stored for the account. There is no OAuth callback and no token
-  refresh, so an expired token gives `auth_expired` until someone provisions a new one.
+- **Credentials:** the adapters get an access token from the credential layer. Onboarded accounts are refreshed
+  automatically; older access-token-only records are used as stored and give `auth_expired` once the token expires.
+  Google refresh tokens of an app in *Testing* status last seven days (per Google's documentation), after which the
+  mailbox must be reconnected; tenants can revoke consent at any time.
 - **Gmail metadata is heuristic.** Search results come from `format=metadata`, which may omit the part tree, so
   `has_attachment` is inferred from the top-level content type (`multipart/mixed`) unless the search itself filtered
   on attachments. `get_message` is exact. `since`/`until` are enforced to the second on the returned messages, so a
@@ -52,8 +70,14 @@ production.
 - **Graph text searches** can likewise return short pages with a cursor, because `unread`, `has_attachment` and the
   exact date range are checked on each page.
 - Dates before 1970 and date-times without a `Z` or `±hh:mm` offset are rejected.
-- Attachments: only metadata (name, type, size, inline flag). No attachment content is requested, stored or
-  returned.
+- Attachments: `get_message` returns metadata only. `get_attachment` limits: `text` downloads at most 2,000,000 bytes and
+  returns at most `max_bytes` (default 200,000) of allow-listed UTF-8 text; `base64` and `link` are strictly at most
+  `max_bytes` (1 to 2,000,000). Base64 inflates the result by a third in the model's context.
+- **Link mode storage lifecycle is the operator's job.** The link expires after at most 900 seconds; the uploaded object
+  does not. Without a bucket lifecycle rule expiring the `attachments/` prefix, uploaded contents persist after the link
+  expires. The bucket must also be private (public access blocked) and the key limited to write and read on that prefix.
+- Onboarding connects own mailboxes only, read-only: no shared mailboxes (Microsoft `Mail.Read.Shared` is not requested),
+  and no write scope until drafts and sending (P1) are built, which needs a new consent per mailbox.
 - IMAP has no read path and returns `not_implemented`.
 - **No live tests.** All tests use synthetic data and a synthetic `fetch`. Provider behavior that cannot be
   confirmed that way (for example the exact `after:`/`before:` boundary Gmail applies, `$search` ranking and
@@ -63,27 +87,29 @@ production.
 
 | Area | Current limitation | Next step |
 | --- | --- | --- |
-| Onboarding | OAuth callbacks and token refresh are missing. Read tools can only use an access token that was provisioned beforehand, and `credentialsFor` does not refresh it. | Connect Microsoft 365 and Gmail accounts and test renewal. |
+| Onboarding | Implemented and tested only with fakes. MCP tokens are created by hand in SQL; there is no token CLI. | Connect a Microsoft 365 and a Gmail test mailbox, test renewal, reconnect and revocation. |
 | Live verification | Nothing has run against Gmail, Microsoft Graph, PostgreSQL or a real MCP client. | Run the read path against a test mailbox for each provider and compare with the synthetic tests. |
 | Search and retrieval | Gmail search metadata is heuristic (see above). IMAP has no read path. Gmail shared mailboxes are not supported. | Confirm the heuristics live, then add IMAP and shared Gmail access. |
-| Attachments | `get_attachment` returns `not_implemented`. | Add file storage, size limits and text extraction. |
+| Attachments | Link mode has only run against a fake S3 transport. The bundled MinIO is plain HTTP and cannot be used (HTTPS endpoint required). No OCR or hash cache. | Verify a real bucket with a lifecycle rule and a minimal-permission key. |
 | Drafts | `create_draft` accepts attachments but omits them from the adapter input. | Pass attachments through or reject unsupported inputs explicitly before enabling drafts. |
 | Sending | Telegram approval is an [interface](src/telegram/approval.ts) only. | Implement single-use approval, recheck draft contents and enforce rate limits before sending. |
-| Local setup | The migration and development scripts read the process environment. Copying `.env` alone does not populate it. | Document environment loading or add it to both scripts. |
+| Local setup | The migration and development scripts read the process environment, not `.env`. The README loads it with `tsx --env-file=.env`. | Add it to the npm scripts. |
 
 ## Next milestone
 
-Complete the [P0 read path](README.md#roadmap). For both Microsoft 365 and Gmail, verify that a test user can
-connect a mailbox, renew access, page through search results, open a message and retrieve an attachment. Include
-tests for expired credentials and partial failures across accounts.
+Verify the [P0 read path](README.md#roadmap) live. For both Microsoft 365 and Gmail, check that a test user can
+connect a mailbox ([local onboarding guide](README.md#connect-a-mailbox-local-onboarding)), renew access, page through
+search results, open a message and retrieve an attachment, and compare with the synthetic tests.
 
 ## Verification
 
 CI has not run on this revision.
 
-Locally, `npm run typecheck`, the full `npm test` suite (367 tests across seven files) and `npm run build` pass. The
-[integration tests](test/integration.test.ts) drive the real MCP server through an in-memory client and the real
-Gmail and Graph adapters, with a synthetic `fetch`. They cover pagination, partial failure, an actual HTTP 403,
-date ranges and cursors, message reads, and a timeout that stops queued Gmail requests. The [tool
-tests](test/tools.test.ts) cover the tool layer with mocked adapters, and the adapter and contract tests pin
-provider behavior. No live mailbox, provider API, database or Telegram bot was exercised.
+Locally, `npm run typecheck`, the full `npm test` suite (847 tests in 18 files) and `npm run build` pass. The
+[wiring tests](test/app-wiring.test.ts) start the real application on a loopback port and drive it with a real MCP
+client: authenticated OAuth start, launch and callback for Gmail and Microsoft 365, token refresh, a real tool call
+through the real adapters, attachment links through the real S3 storage factory over a fake transport, closed defaults
+(including leftover S3 settings), invalid and incomplete settings, status and provider/ownership mismatches, reconnect
+after `invalid_grant`, user isolation and log hygiene. [Config](test/config.test.ts), [refresh](test/oauth-refresh.test.ts),
+[integration](test/integration.test.ts), [tool](test/tools.test.ts) and adapter tests cover the layers below. Only
+loopback sockets are used. No live mailbox, provider API, database, Redis, bucket or Telegram bot was exercised.

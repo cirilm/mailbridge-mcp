@@ -5,7 +5,8 @@ services:
     environment:
       DATABASE_URL: postgres://mailbridge:mailbridge@postgres:5432/mailbridge
       REDIS_URL: redis://valkey:6379
-      S3_ENDPOINT: http://minio:9000
+      # Attachment links stay off unless ATTACHMENT_LINKS_ENABLED=true is set in .env. The bundled minio speaks plain
+      # http and link mode requires an https S3 endpoint, so no S3 endpoint is wired here.
     ports:
       - "8080:8080"
     depends_on: [postgres, valkey, minio]

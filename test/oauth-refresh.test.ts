@@ -300,6 +300,7 @@ describe("lock", () => {
     const row = seed(h, gmailSecret(h));
     let reads = 0;
     const store = {
+      getAccount: h.store.getAccount.bind(h.store),
       getEncryptedCredentials: async (u: string, a: string) => {
         reads += 1;
         const blob = await h.store.getEncryptedCredentials(u, a);
@@ -393,6 +394,147 @@ describe("races with reconnect (compare-and-swap)", () => {
 
     expect(await pending).toEqual({ accessToken: "reconnected-access" });
     expect(stored(h).refreshToken).toBe("reconnected-refresh");
+  });
+});
+
+describe("provider and ownership checks", () => {
+  const valid = (h: Harness) => ({ expiresAt: h.redis.clock + 10 * 60_000 });
+
+  it.each([
+    ["a Gmail record on a Microsoft 365 account", "gmail", "m365"],
+    ["a Microsoft 365 record on a Gmail account", "m365", "gmail"],
+  ] as const)("fails closed for %s, before any token is returned or any request is made", async (_name, recordProvider, rowProvider) => {
+    for (const fresh of [true, false]) {
+      const h = harness();
+      const secret = recordProvider === "gmail" ? gmailSecret(h, fresh ? valid(h) : {}) : m365Secret(h, fresh ? valid(h) : {});
+      seed(h, secret, rowProvider);
+      const err = await failure(service(h).credentialsFor("user-1", account({ provider: rowProvider })));
+      expect(String(err)).toBe("Error: Credentials invalid");
+      expect(String(err)).not.toContain("old-");
+      expect(h.net.requests).toEqual([]);
+      expect(h.redis.keys()).toEqual([]);
+    }
+  });
+
+  it("fails closed when the caller's account disagrees with the stored one, even with a valid token", async () => {
+    const h = harness();
+    seed(h, gmailSecret(h, valid(h)));
+    const svc = service(h);
+    await expect(svc.credentialsFor("user-1", account({ provider: "m365" }))).rejects.toThrow("Credentials invalid");
+    await expect(svc.credentialsFor("user-1", account({ mailboxType: "shared" }))).rejects.toThrow("Credentials invalid");
+    await expect(svc.credentialsFor("user-1", account({ userId: "user-2" }))).rejects.toThrow("Credentials invalid");
+    expect(h.net.requests).toEqual([]);
+    // The matching call still works.
+    expect(await svc.credentialsFor("user-1", account())).toEqual({ accessToken: "old-access" });
+  });
+
+  it("refuses an OAuth record on a shared mailbox row", async () => {
+    const h = harness();
+    seed(h, gmailSecret(h, valid(h)), "gmail", { mailbox_type: "shared" });
+    await expect(service(h).credentialsFor("user-1", account({ mailboxType: "shared" }))).rejects.toThrow("Credentials invalid");
+    await expect(service(h).credentialsFor("user-1", account())).rejects.toThrow("Credentials invalid");
+    expect(h.net.requests).toEqual([]);
+  });
+
+  it("still returns legacy access-only and IMAP records whatever the provider or mailbox type", async () => {
+    const h = harness();
+    seed(h, { accessToken: "legacy-token" }, "m365", { mailbox_type: "shared", auth_type: "access_token" });
+    expect(await service(h).credentialsFor("user-1", account({ provider: "m365", mailboxType: "shared" }))).toEqual({ accessToken: "legacy-token" });
+    expect(await service(h).credentialsFor("user-1", account({ provider: "gmail" }))).toEqual({ accessToken: "legacy-token" });
+    expect(h.net.requests).toEqual([]);
+  });
+});
+
+describe("account status is read from the database", () => {
+  it("does not trust the caller's copy: a persisted reauth_required stops a refresh the caller thought possible", async () => {
+    const h = harness();
+    seed(h, gmailSecret(h), "gmail", { status: "reauth_required" });
+    const err = await failure(service(h).credentialsFor("user-1", account({ status: "ok" })));
+    expect((err as AdapterError).code).toBe("auth_expired");
+    expect(h.net.requests).toEqual([]);
+    expect(h.redis.keys()).toEqual([]);
+  });
+
+  it("does not hand out an access token of an account that needs reauthorization", async () => {
+    const h = harness();
+    seed(h, gmailSecret(h, { expiresAt: h.redis.clock + 10 * 60_000 }), "gmail", { status: "reauth_required" });
+    const err = await failure(service(h).credentialsFor("user-1", account()));
+    expect((err as AdapterError).code).toBe("auth_expired");
+  });
+
+  it("does not fail on a stale reauth_required copy once the account was reconnected", async () => {
+    const h = harness();
+    seed(h, gmailSecret(h));
+    const creds = await service(h).credentialsFor("user-1", account({ status: "reauth_required" }));
+    expect(creds).toEqual({ accessToken: "g-access-2" });
+    expect(tokenRequests(h)).toHaveLength(1);
+  });
+
+  it("believes a reauth_required status only for the credentials it was read with: a reconnect in between wins", async () => {
+    const h = harness();
+    const row = seed(h, gmailSecret(h), "gmail", { status: "reauth_required" });
+    let reads = 0;
+    const store = {
+      getAccount: h.store.getAccount.bind(h.store),
+      getEncryptedCredentials: async (u: string, a: string) => {
+        reads += 1;
+        // The status was just read as reauth_required; a reconnect lands before the credentials are read again.
+        if (reads === 2) {
+          row.credentials = encryptCredentials(MASTER_KEY, ID, gmailSecret(h, { accessToken: "reconnected-access", expiresAt: h.redis.clock + 3600_000 }));
+          row.status = "ok";
+        }
+        return h.store.getEncryptedCredentials(u, a);
+      },
+      replaceCredentials: h.store.replaceCredentials.bind(h.store),
+      markReauthRequired: h.store.markReauthRequired.bind(h.store),
+    };
+    expect(await service(h, { store }).credentialsFor("user-1", account({ status: "reauth_required" }))).toEqual({ accessToken: "reconnected-access" });
+    expect(h.net.requests).toEqual([]);
+  });
+
+  it("re-reads the status after taking the lock and never uses a refresh token that was rejected meanwhile", async () => {
+    const h = harness();
+    const row = seed(h, gmailSecret(h));
+    let reads = 0;
+    const store = {
+      getAccount: async (u: string, a: string) => {
+        reads += 1;
+        // First read: before the lock. Second read: after it. Another process marks the account in between.
+        if (reads === 2) row.status = "reauth_required";
+        return h.store.getAccount(u, a);
+      },
+      getEncryptedCredentials: h.store.getEncryptedCredentials.bind(h.store),
+      replaceCredentials: h.store.replaceCredentials.bind(h.store),
+      markReauthRequired: h.store.markReauthRequired.bind(h.store),
+    };
+    const err = await failure(service(h, { store }).credentialsFor("user-1", account()));
+    expect((err as AdapterError).code).toBe("auth_expired");
+    expect(h.net.requests).toEqual([]);
+    expect(h.redis.keys()).toEqual([]);
+  });
+
+  it("starts over when the credentials changed under the lock, then believes the status stored with the new ones", async () => {
+    const h = harness();
+    const row = seed(h, gmailSecret(h));
+    let reads = 0;
+    const store = {
+      getAccount: async (u: string, a: string) => {
+        reads += 1;
+        if (reads === 2) {
+          // After the lock: other processes replaced the credentials and the new ones were rejected right away.
+          row.credentials = encryptCredentials(MASTER_KEY, ID, gmailSecret(h, { accessToken: "newer-access" }));
+          row.status = "reauth_required";
+        }
+        return h.store.getAccount(u, a);
+      },
+      getEncryptedCredentials: h.store.getEncryptedCredentials.bind(h.store),
+      replaceCredentials: h.store.replaceCredentials.bind(h.store),
+      markReauthRequired: h.store.markReauthRequired.bind(h.store),
+    };
+    const err = await failure(service(h, { store }).credentialsFor("user-1", account()));
+    expect((err as AdapterError).code).toBe("auth_expired");
+    expect(h.net.requests).toEqual([]);
+    expect(h.redis.keys()).toEqual([]);
   });
 });
 

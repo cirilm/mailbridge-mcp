@@ -1,4 +1,16 @@
 import { z } from "zod";
+import { MAX_LINK_TTL_SECONDS, DEFAULT_LINK_TTL_SECONDS } from "./attachments/storage.js";
+
+/** A configuration problem. The message names settings only, never a configured value, so it is safe to print. */
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+/** An empty value (`NAME=` in an env file) counts as not set. */
+const unsetIfEmpty = (value: unknown): unknown => (value === "" ? undefined : value);
 
 const Env = z.object({
   PUBLIC_URL: z.string().url(),
@@ -6,10 +18,22 @@ const Env = z.object({
   MASTER_KEY: z.string().min(1, "MASTER_KEY is required (32 bytes, base64)"),
   DATABASE_URL: z.string().min(1),
   REDIS_URL: z.string().min(1),
-  S3_ENDPOINT: z.string().optional(),
-  S3_BUCKET: z.string().default("mailbridge-attachments"),
-  S3_ACCESS_KEY: z.string().optional(),
-  S3_SECRET_KEY: z.string().optional(),
+  /**
+   * Attachment download links (`get_attachment` mode `link`) are off unless this is exactly `true`. The S3_*
+   * settings below are not read at all while it is off, so values left over from an older compose file or env
+   * file can never switch the feature on. Any other value than `true` or `false` stops the start.
+   */
+  ATTACHMENT_LINKS_ENABLED: z.preprocess(unsetIfEmpty, z.enum(["true", "false"]).default("false")),
+  /** Link lifetime in seconds, 1 to 900. Default 300. */
+  ATTACHMENT_LINK_TTL_SECONDS: z.preprocess(unsetIfEmpty, z.string().optional()),
+  /** `https://` origin of the S3-compatible service. There is no default and no fallback to an AWS region endpoint. */
+  S3_ENDPOINT: z.preprocess(unsetIfEmpty, z.string().optional()),
+  S3_BUCKET: z.preprocess(unsetIfEmpty, z.string().optional()),
+  S3_REGION: z.preprocess(unsetIfEmpty, z.string().optional()),
+  S3_ACCESS_KEY: z.preprocess(unsetIfEmpty, z.string().optional()),
+  S3_SECRET_KEY: z.preprocess(unsetIfEmpty, z.string().optional()),
+  /** `true` for services that address buckets by path (for example many self-hosted S3 services). Default `false`. */
+  S3_FORCE_PATH_STYLE: z.preprocess(unsetIfEmpty, z.enum(["true", "false"]).optional()),
   M365_CLIENT_ID: z.string().optional(),
   M365_CLIENT_SECRET: z.string().optional(),
   GOOGLE_CLIENT_ID: z.string().optional(),
@@ -20,11 +44,92 @@ const Env = z.object({
 
 export type Config = z.infer<typeof Env>;
 
+/** Validated settings of the S3 link storage. Exists only when links were explicitly enabled. */
+export interface S3LinkSettings {
+  endpoint: string;
+  bucket: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  forcePathStyle: boolean;
+  ttlSeconds: number;
+}
+
+export type AttachmentLinkEnv = Pick<
+  Config,
+  | "ATTACHMENT_LINKS_ENABLED"
+  | "ATTACHMENT_LINK_TTL_SECONDS"
+  | "S3_ENDPOINT"
+  | "S3_BUCKET"
+  | "S3_REGION"
+  | "S3_ACCESS_KEY"
+  | "S3_SECRET_KEY"
+  | "S3_FORCE_PATH_STYLE"
+>;
+
+const REQUIRED_WHEN_ENABLED = ["S3_ENDPOINT", "S3_BUCKET", "S3_REGION", "S3_ACCESS_KEY", "S3_SECRET_KEY"] as const;
+
+/** Cloudflare R2 is not an approved destination for attachment contents. */
+function isR2Host(hostname: string): boolean {
+  return hostname.includes("cloudflarestorage.com") || hostname === "r2.dev" || hostname.endsWith(".r2.dev");
+}
+
+/**
+ * `undefined` unless `ATTACHMENT_LINKS_ENABLED` is `true`. When it is, every setting must be present and valid:
+ * an `https://` origin without path, credentials, query or fragment (and not R2), bucket, region, access key,
+ * secret key, and a lifetime of 1 to 900 seconds. Nothing is taken from the ambient environment, and errors
+ * name the setting, never its value.
+ */
+export function attachmentLinkSettings(env: AttachmentLinkEnv): S3LinkSettings | undefined {
+  if (env.ATTACHMENT_LINKS_ENABLED !== "true") return undefined;
+
+  const missing = REQUIRED_WHEN_ENABLED.filter((name) => env[name] === undefined);
+  if (missing.length > 0) {
+    throw new ConfigError(`Attachment links are enabled but these settings are missing: ${missing.join(", ")}`);
+  }
+
+  let url: URL;
+  try {
+    url = new URL(env.S3_ENDPOINT ?? "");
+  } catch {
+    throw new ConfigError("S3_ENDPOINT must be an https:// origin");
+  }
+  if (
+    url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.search !== "" ||
+    url.hash !== "" ||
+    url.pathname !== "/"
+  ) {
+    throw new ConfigError("S3_ENDPOINT must be an https:// origin without path, credentials, query or fragment");
+  }
+  if (isR2Host(url.hostname)) throw new ConfigError("S3_ENDPOINT must not be a Cloudflare R2 endpoint");
+
+  const rawTtl = env.ATTACHMENT_LINK_TTL_SECONDS;
+  const ttlSeconds = rawTtl === undefined ? DEFAULT_LINK_TTL_SECONDS : /^\d{1,4}$/.test(rawTtl) ? Number(rawTtl) : Number.NaN;
+  if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds > MAX_LINK_TTL_SECONDS) {
+    throw new ConfigError(`ATTACHMENT_LINK_TTL_SECONDS must be an integer from 1 to ${MAX_LINK_TTL_SECONDS}`);
+  }
+
+  return {
+    endpoint: url.origin,
+    bucket: env.S3_BUCKET ?? "",
+    region: env.S3_REGION ?? "",
+    accessKeyId: env.S3_ACCESS_KEY ?? "",
+    secretAccessKey: env.S3_SECRET_KEY ?? "",
+    forcePathStyle: env.S3_FORCE_PATH_STYLE === "true",
+    ttlSeconds,
+  };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const parsed = Env.safeParse(env);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("\n");
-    throw new Error(`Invalid configuration:\n${issues}`);
+    throw new ConfigError(`Invalid configuration:\n${issues}`);
   }
+  // Fail at start, not at the first attachment request.
+  attachmentLinkSettings(parsed.data);
   return parsed.data;
 }

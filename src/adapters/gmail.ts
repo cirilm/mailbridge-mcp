@@ -57,7 +57,10 @@ export interface GmailAdapterOptions {
 
 /**
  * Gmail adapter over the Gmail REST API with a caller-supplied access token (`fetch` only, no SDK).
- * Scopes: gmail.modify, gmail.send. Restricted scopes: public use needs Google verification.
+ * Scopes: onboarding (src/oauth) requests only `gmail.readonly` (plus `openid` for the identity lookup). That is all the
+ * read path needs. Drafts and sending (P1) will need `gmail.modify` / `gmail.send`, which means a new consent for every
+ * connected mailbox. Every Gmail scope that reads mail is restricted: public use needs Google verification.
+ * Tokens: the adapter only receives an access token; refresh happens in `CredentialService` (src/oauth/refresh.ts).
  * Drafts are built as RFC 822 MIME (nodemailer's MailComposer) and sent base64url-encoded.
  * Message size limit: 25 MB including attachments.
  *

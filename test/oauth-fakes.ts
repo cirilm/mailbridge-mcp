@@ -2,7 +2,7 @@
  * Synthetic collaborators for the OAuth tests: Redis, PostgreSQL and the provider network.
  * Nothing here touches a real service, credential or mailbox.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import type pg from "pg";
@@ -107,6 +107,9 @@ export class FakePg {
   users = new Set<string>();
   accounts: AccountRow[] = [];
   recipientRules: { account_id: string; kind: string; pattern: string }[] = [];
+  /** token hash -> user id (static MCP bearer tokens). */
+  tokens = new Map<string, string>();
+  readonly audits: unknown[][] = [];
   readonly statements: string[] = [];
   private userLocks = new Map<string, symbol>();
   private rowLocks = new Map<string, symbol>();
@@ -121,6 +124,11 @@ export class FakePg {
 
   addUser(userId: string): void {
     this.users.add(userId);
+  }
+
+  /** Registers a synthetic bearer token for `userId`, stored by hash like the real `mcp_tokens` table. */
+  addToken(bearer: string, userId: string): void {
+    this.tokens.set(createHash("sha256").update(bearer).digest("hex"), userId);
   }
 
   seed(row: Partial<AccountRow> & Pick<AccountRow, "account_id" | "user_id" | "provider" | "address" | "credentials">): AccountRow {
@@ -211,6 +219,28 @@ export class FakePg {
     if (sql === "ROLLBACK") {
       if (tx) this.finish(tx, true);
       return ok();
+    }
+
+    if (sql === "SELECT user_id FROM mcp_tokens WHERE token_hash = $1 AND revoked_at IS NULL") {
+      const user = this.tokens.get(String(p[0]));
+      return ok(user === undefined ? [] : [{ user_id: user }]);
+    }
+
+    if (sql === "SELECT * FROM accounts WHERE user_id = $1 ORDER BY is_default DESC, label") {
+      const rows = this.accounts
+        .filter((r) => r.user_id === p[0])
+        .sort((a, b) => Number(b.is_default) - Number(a.is_default) || a.label.localeCompare(b.label));
+      return ok(rows.map((r) => ({ ...r })));
+    }
+
+    if (sql === "SELECT * FROM accounts WHERE user_id = $1 AND account_id = $2") {
+      const a = this.accounts.find((r) => r.user_id === p[0] && r.account_id === p[1]);
+      return ok(a ? [{ ...a }] : []);
+    }
+
+    if (sql.startsWith("INSERT INTO audit_log(")) {
+      this.audits.push([...p]);
+      return ok([], 1);
     }
 
     if (sql === "SELECT credentials FROM accounts WHERE user_id = $1 AND account_id = $2") {

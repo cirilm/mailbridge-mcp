@@ -12,8 +12,8 @@ MCP clients ───▶ │ MCP endpoint · auth · onboarding · account routi
                            ▼                       ▼                        ▼
                      Microsoft 365               Gmail                Any IMAP/SMTP host
 
-Supporting services: Postgres (accounts, policy, audit, encrypted credentials) · Redis/Valkey (token locks, rate limits)
-                     · S3-compatible file store (attachments, extracted text, OCR worker)
+Supporting services: Postgres (accounts, policy, audit, encrypted credentials) · Redis/Valkey (one-time OAuth state, refresh locks)
+                     · optional S3-compatible store for attachment links (off unless explicitly enabled)
 ```
 
 ## Request path
@@ -21,7 +21,7 @@ Supporting services: Postgres (accounts, policy, audit, encrypted credentials) �
 1. The client calls a tool with its bearer token (OAuth 2.1 from P3).
 2. The service maps the token to a user and checks the requested account belongs to that user. Every database query is scoped by `user_id`.
 3. Policy is applied (recipient rules, rate limits, send policy).
-4. Stored credentials are decrypted and, for OAuth accounts, exchanged for a fresh access token under a per-account Redis lock.
+4. Stored credentials are decrypted and, for OAuth accounts, checked against the account (provider, user, own mailbox, persisted status) and exchanged for a fresh access token under a per-account Redis lock, see [Wiring](#wiring) and [OAuth onboarding and refresh](#oauth-onboarding-and-refresh).
 5. The adapter calls the provider and returns the normalized model. All mail content is marked `untrusted: true`.
 6. An audit row is written. Message bodies are never logged or stored.
 
@@ -34,9 +34,31 @@ Supporting services: Postgres (accounts, policy, audit, encrypted credentials) �
 | 3–4 | Adapter searches: Graph `$search`, Gmail `q=`, IMAP `SEARCH` |
 | 5 | Client gets a normalized, untrusted list |
 | 6–8 | `get_message` / `get_attachment`: adapter fetches body and binaries; mailparser splits MIME |
-| 9 | Files go to the file store; text extracted, OCR for scans; cached by file hash |
-| 10 | Client gets clean text plus a 15-minute signed link per file |
+| 9 | The adapter fetches the bytes (at most 2,000,000, strictly bounded); `text` mode extracts allow-listed UTF-8 text. Planned, not built: OCR and caching by file hash |
+| 10 | Client gets bounded text, base64, or (only if the operator enabled link mode) a presigned link valid for at most 15 minutes |
 | 11 | Audit row (no body) |
+
+## Wiring
+
+`src/app.ts` builds the HTTP application from injected collaborators (database store, Redis, master key, logger, provider `fetch`, adapters, storage factory) and returns a server that is not listening; importing it has no side effects. `src/index.ts` is the only entry point: it reads the environment, connects PostgreSQL and Redis and starts listening. Tests build the same application with fakes and drive it through a real loopback HTTP server and an MCP client.
+
+Each `/mcp` request authenticates a bearer token, creates one MCP server through `createMailbridgeServer` with the user's context and the tool dependencies, and discards it afterwards (stateless). Start-up configuration errors are fixed, sanitized messages that name settings, never values; no error object is logged anywhere in the request path.
+
+**Attachment links are strictly opt-in.** The link storage exists only if `ATTACHMENT_LINKS_ENABLED=true` and a complete, valid S3 configuration (HTTPS origin, bucket, region, access key, secret key; lifetime 1 to 900 seconds) is present; it is built by the existing S3 storage factory from those values alone (no AWS environment, profile or default endpoint; no R2). Otherwise no storage client is created and `get_attachment` refuses link mode before it fetches anything. Settings left over in an environment or compose file never switch it on. The bucket must be private and must expire the `attachments/` prefix itself: MailBridge does not delete uploaded objects after a link expires.
+
+## OAuth onboarding and refresh
+
+Own-mailbox onboarding for Gmail and Microsoft 365 (`src/oauth`): `POST /oauth/{provider}/start` (bearer-authenticated) stores a two-minute single-use ticket in Redis and returns a launch URL; the launch route sets a random browser-binding cookie (only its hash is stored) and redirects to the provider with PKCE and a ten-minute single-use state; the callback checks state, binding and issuer, exchanges the code, requires the read-only scopes (`gmail.readonly`; `Mail.Read` and `User.Read`) and a refresh token, reads the identity from the provider's API (ID tokens are never trusted) and stores the account in one transaction scoped to the user. A reconnect is accepted only for the same provider, mailbox type `own` and the same immutable provider subject. Microsoft requires an explicit tenant GUID.
+
+`CredentialService.credentialsFor` is the only place refresh tokens are used:
+
+- Records that are not OAuth records (access token only, IMAP) are returned exactly as stored.
+- An OAuth record is used only when the stored provider equals the account's provider (persisted and as passed by the caller) and the account is an own mailbox of this user; otherwise it fails closed before any token is returned or any request is made.
+- The account status is re-read from the database on every call, never taken from the caller's copy, and again after the refresh lock is acquired. `reauth_required` fails with `auth_expired` while the stored credentials are the ones the status was read with; if a reconnect replaced them in between, the new credentials are used.
+- An expired token is refreshed by one process at a time (Redis lock with owner-checked release). The result is written with a compare-and-swap on the exact encrypted record that was read, before the new token is used; a lost swap means a reconnect or another refresh won and the row is read again. `invalid_grant` marks the account with the same compare-and-swap.
+- Adapters only ever receive `{ accessToken }`.
+
+Nothing here has run against Google or Microsoft: the tests use a synthetic `fetch`, an in-memory Redis and PostgreSQL.
 
 ## Send flow
 
@@ -54,7 +76,7 @@ Supporting services: Postgres (accounts, policy, audit, encrypted credentials) �
 
 ## Credentials
 
-- Refresh tokens and IMAP passwords are encrypted per account with AES-256-GCM using envelope encryption. The account ID is bound as authenticated data, so a blob cannot be moved between accounts.
+- Refresh tokens and IMAP passwords are encrypted per account with AES-256-GCM using envelope encryption. The account ID is bound as authenticated data, so a blob cannot be moved between accounts. Records are additionally checked against the account's provider and mailbox type before use.
 - The master key comes from the environment or a KMS; it is never stored in the database or the repository.
 - OAuth consent runs through this service's own callbacks; operators register their own Entra and Google apps.
 
@@ -69,4 +91,4 @@ Supporting services: Postgres (accounts, policy, audit, encrypted credentials) �
 
 ## Exposure
 
-Only the service (MCP endpoint, sign-up/onboarding pages, OAuth callbacks) is reachable from the internet, behind a reverse proxy. Postgres, Redis and the file store stay on the internal network.
+Only the service (MCP endpoint, sign-up/onboarding pages, OAuth callbacks) is reachable from the internet, behind a reverse proxy. Postgres and Redis stay on the internal network. If attachment links are enabled, the bucket is reachable only through presigned links (public access blocked) and its lifecycle rule is part of the deployment.
