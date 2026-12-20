@@ -1,33 +1,147 @@
+import { AdapterError, toAdapterError } from "./errors.js";
+import { buildGmailFilters } from "./gmail-query.js";
+import {
+  asRecord,
+  decodeHtmlEntities,
+  decodeMimeWords,
+  parseAddressList,
+  plainText,
+  readHeaders,
+  readPayload,
+} from "./gmail-mime.js";
+import {
+  GMAIL_CONCURRENCY,
+  decodeCursor,
+  encodeCursor,
+  getJson,
+  resolveLimit,
+  type CursorScope,
+  type FetchFn,
+} from "./read.js";
 import {
   NotImplementedError,
   type Account,
   type AdapterCredentials,
+  type Address,
   type AttachmentContent,
   type Draft,
   type DraftInput,
   type MailAdapter,
   type Message,
+  type MessageSummary,
   type SearchQuery,
   type SearchResult,
 } from "./types.js";
 
+/** The only Gmail endpoint this adapter talks to. Nothing caller-supplied can change host or user. */
+const BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
+/** Gmail message and thread IDs are short hex strings; anything else is refused before a request. */
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** Access tokens are sent in a header: printable ASCII only, so a token can never inject a header. */
+const TOKEN = /^[\x21-\x7e]{1,4096}$/;
+const SUMMARY_HEADERS = ["From", "To", "Subject", "Date", "Content-Type"] as const;
+const MAX_SUBJECT_CHARS = 1000;
+const MAX_SNIPPET_CHARS = 1000;
+const FOLDER_LABELS = ["INBOX", "SENT", "DRAFT", "SPAM", "TRASH"] as const;
+
+export interface GmailAdapterOptions {
+  /** Replaces the global `fetch`. Tests inject a synthetic one; production leaves it unset. */
+  fetchImpl?: FetchFn;
+}
+
 /**
- * Gmail adapter (googleapis).
+ * Gmail adapter over the Gmail REST API with a caller-supplied access token (`fetch` only, no SDK).
  * Scopes: gmail.modify, gmail.send. Restricted scopes: public use needs Google verification.
  * Drafts are built as RFC 822 MIME (nodemailer's MailComposer) and sent base64url-encoded.
  * Message size limit: 25 MB including attachments.
+ *
+ * Implemented: search, getMessage. Both are read-only. Everything else is still a stub.
  */
 export class GmailAdapter implements MailAdapter {
   readonly provider = "gmail" as const;
+  private readonly fetchImpl: FetchFn | undefined;
 
-  // TODO(P0): users.messages.list({ q }) + users.messages.get(format=metadata)
-  async search(_a: Account, _c: AdapterCredentials, _q: SearchQuery): Promise<SearchResult> {
-    throw new NotImplementedError(this.provider, "search");
+  constructor(options: GmailAdapterOptions = {}) {
+    this.fetchImpl = options.fetchImpl;
   }
-  // TODO(P0): users.messages.get(format=full), walk payload parts
-  async getMessage(_a: Account, _c: AdapterCredentials, _id: string): Promise<Message> {
-    throw new NotImplementedError(this.provider, "getMessage");
+
+  /** users.messages.list (IDs) then users.messages.get(format=metadata), at most 5 requests in flight. */
+  async search(account: Account, creds: AdapterCredentials, q: SearchQuery): Promise<SearchResult> {
+    try {
+      const token = this.authorize(account, creds);
+      const limit = resolveLimit(q.limit);
+      const filters = buildGmailFilters(q);
+      const scope: CursorScope = { provider: "gmail", accountId: account.accountId, query: q };
+      const continuation = q.cursor === undefined ? undefined : decodeCursor(q.cursor, scope);
+
+      const params = new URLSearchParams({ maxResults: String(limit), fields: "messages(id,threadId),nextPageToken" });
+      if (filters.q !== undefined) params.set("q", filters.q);
+      if (filters.labelId !== undefined) params.set("labelIds", filters.labelId);
+      if (filters.includeSpamTrash) params.set("includeSpamTrash", "true");
+      if (continuation !== undefined) params.set("pageToken", continuation.value);
+
+      const list = asRecord(await this.get(`/messages?${params.toString()}`, token));
+      if (list === undefined) throw new AdapterError("provider_error");
+      if (list.messages !== undefined && !Array.isArray(list.messages)) throw new AdapterError("provider_error");
+      const entries = ((list.messages as unknown[] | undefined) ?? []).slice(0, limit);
+      const ids = entries.map((entry) => {
+        const id = asRecord(entry)?.id;
+        if (typeof id !== "string" || !ID.test(id)) throw new AdapterError("provider_error");
+        return id;
+      });
+
+      const nextPageToken = list.nextPageToken;
+      let nextCursor: string | undefined;
+      if (nextPageToken !== undefined && nextPageToken !== "") {
+        if (typeof nextPageToken !== "string") throw new AdapterError("provider_error");
+        nextCursor = encodeCursor(scope, { kind: "pageToken", value: nextPageToken });
+      }
+
+      const found = await mapBounded(ids, GMAIL_CONCURRENCY, async (id) => {
+        try {
+          const detail = new URLSearchParams({ format: "metadata" });
+          for (const name of SUMMARY_HEADERS) detail.append("metadataHeaders", name);
+          return toSummary(account, await this.get(`/messages/${encodeURIComponent(id)}?${detail.toString()}`, token), id, q);
+        } catch (err) {
+          // A message deleted between the list and the detail request is skipped, not an error.
+          if (toAdapterError(err).code === "not_found") return undefined;
+          throw err;
+        }
+      });
+
+      const result: SearchResult = { messages: found.filter((m): m is MessageSummary => m !== undefined) };
+      if (nextCursor !== undefined) result.nextCursor = nextCursor;
+      return result;
+    } catch (err) {
+      throw toAdapterError(err);
+    }
   }
+
+  /** users.messages.get(format=full), walking the payload tree. Attachment content is never fetched. */
+  async getMessage(account: Account, creds: AdapterCredentials, providerId: string): Promise<Message> {
+    try {
+      const token = this.authorize(account, creds);
+      if (typeof providerId !== "string" || !ID.test(providerId)) throw new AdapterError("not_found");
+
+      const raw = await this.get(`/messages/${encodeURIComponent(providerId)}?format=full`, token);
+      const common = parseCommon(raw, providerId);
+      const content = readPayload(common.payload, true);
+      const summary = summaryFields(account, common, content.attachments.some((a) => !a.isInline));
+
+      const message: Message = {
+        ...summary,
+        cc: parseAddressList(common.headers.get("cc")),
+        bodyText: content.text ?? "",
+        attachments: content.attachments,
+        flags: { read: !common.labels.has("UNREAD"), flagged: common.labels.has("STARRED") },
+      };
+      if (content.html !== undefined) message.bodyHtml = content.html;
+      return message;
+    } catch (err) {
+      throw toAdapterError(err);
+    }
+  }
+
   // TODO(P0): users.messages.attachments.get
   async getAttachment(_a: Account, _c: AdapterCredentials, _id: string, _att: string): Promise<AttachmentContent> {
     throw new NotImplementedError(this.provider, "getAttachment");
@@ -46,4 +160,128 @@ export class GmailAdapter implements MailAdapter {
   async health(_a: Account, _c: AdapterCredentials): Promise<"ok" | "reauth_required" | "error"> {
     throw new NotImplementedError(this.provider, "health");
   }
+
+  /** Checks the account and credentials before any request is built. Returns the access token. */
+  private authorize(account: Account, creds: AdapterCredentials): string {
+    if (account.provider !== "gmail") throw new AdapterError("provider_error");
+    // Delegated or shared mailboxes need a different API path and consent model: not supported yet.
+    if (account.mailboxType === "shared") throw new AdapterError("not_implemented");
+    const token = creds.accessToken;
+    if (typeof token !== "string" || !TOKEN.test(token)) throw new AdapterError("auth_expired");
+    return token;
+  }
+
+  private get(pathAndQuery: string, token: string): Promise<unknown> {
+    return getJson(`${BASE}${pathAndQuery}`, token, this.fetchImpl === undefined ? {} : { fetchImpl: this.fetchImpl });
+  }
+}
+
+/** Runs `fn` over `items` with at most `limit` calls in flight. Results keep input order; the first failure stops new work. */
+async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array<R>(items.length);
+  let next = 0;
+  let failure: { error: unknown } | undefined;
+  const worker = async (): Promise<void> => {
+    while (failure === undefined) {
+      const index = next++;
+      if (index >= items.length) return;
+      try {
+        results[index] = await fn(items[index] as T);
+      } catch (error) {
+        failure ??= { error };
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failure !== undefined) throw failure.error;
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// Response normalization
+// ---------------------------------------------------------------------------
+
+interface CommonFields {
+  id: string;
+  threadId?: string;
+  labels: Set<string>;
+  headers: Map<string, string>;
+  payload: Record<string, unknown>;
+  date: string;
+  snippet: string;
+}
+
+function parseCommon(raw: unknown, expectedId: string): CommonFields {
+  const msg = asRecord(raw);
+  const payload = asRecord(msg?.payload);
+  if (msg === undefined || payload === undefined || msg.id !== expectedId) throw new AdapterError("provider_error");
+
+  const labels = new Set<string>();
+  if (msg.labelIds !== undefined) {
+    if (!Array.isArray(msg.labelIds)) throw new AdapterError("provider_error");
+    for (const label of msg.labelIds as unknown[]) if (typeof label === "string") labels.add(label);
+  }
+  const headers = readHeaders(payload);
+  const common: CommonFields = {
+    id: expectedId,
+    labels,
+    headers,
+    payload,
+    date: dateOf(msg.internalDate, headers.get("date")),
+    snippet: typeof msg.snippet === "string" ? plainText(decodeHtmlEntities(msg.snippet), MAX_SNIPPET_CHARS) : "",
+  };
+  if (msg.threadId !== undefined) {
+    if (typeof msg.threadId !== "string" || !ID.test(msg.threadId)) throw new AdapterError("provider_error");
+    common.threadId = msg.threadId;
+  }
+  return common;
+}
+
+/** ISO 8601 UTC from Gmail's `internalDate` (epoch milliseconds), falling back to the Date header. */
+function dateOf(internalDate: unknown, header: string | undefined): string {
+  if (typeof internalDate === "string" && /^\d{1,15}$/.test(internalDate)) {
+    return new Date(Number(internalDate)).toISOString();
+  }
+  const parsed = header === undefined ? Number.NaN : Date.parse(header);
+  if (Number.isNaN(parsed)) throw new AdapterError("provider_error");
+  return new Date(parsed).toISOString();
+}
+
+function summaryFields(account: Account, common: CommonFields, hasAttachment: boolean): MessageSummary {
+  const from: Address | undefined = parseAddressList(common.headers.get("from"))[0];
+  const folder = FOLDER_LABELS.find((label) => common.labels.has(label));
+  const summary: MessageSummary = {
+    messageId: `${account.accountId}:${common.id}`,
+    accountId: account.accountId,
+    to: parseAddressList(common.headers.get("to")),
+    date: common.date,
+    subject: plainText(decodeMimeWords(common.headers.get("subject") ?? ""), MAX_SUBJECT_CHARS),
+    snippet: common.snippet,
+    hasAttachment,
+    untrusted: true,
+  };
+  if (common.threadId !== undefined) summary.threadId = common.threadId;
+  if (folder !== undefined) summary.folder = folder;
+  if (from !== undefined) summary.from = from;
+  return summary;
+}
+
+/**
+ * Summary from a `format=metadata` response. Gmail may omit the part tree there, so when no parts are
+ * present a top-level multipart/mixed content type counts as "has attachment". A search that filtered on
+ * `hasAttachment` is authoritative, because Gmail applied that filter itself.
+ */
+function toSummary(account: Account, raw: unknown, expectedId: string, q: SearchQuery): MessageSummary {
+  const common = parseCommon(raw, expectedId);
+  let hasAttachment: boolean;
+  if (q.hasAttachment !== undefined) {
+    hasAttachment = q.hasAttachment;
+  } else if (Array.isArray(common.payload.parts)) {
+    hasAttachment = readPayload(common.payload, false).attachments.some((a) => !a.isInline);
+  } else {
+    const type = (common.headers.get("content-type") ?? String(common.payload.mimeType ?? "")).toLowerCase();
+    hasAttachment = type.startsWith("multipart/mixed");
+  }
+  return summaryFields(account, common, hasAttachment);
 }
