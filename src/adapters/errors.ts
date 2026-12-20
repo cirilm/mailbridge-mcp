@@ -34,11 +34,16 @@ export class AdapterError extends Error {
   }
 }
 
-/** Maps a provider HTTP status to an AdapterError. Only the status is used, never the body. */
+/**
+ * Maps a provider HTTP status to an AdapterError. Only the status is used, never the body.
+ *
+ * 403 is ambiguous: providers use it for expired or revoked credentials but also for missing
+ * scopes, policy blocks and quota. Telling them apart would need the error body, which is never
+ * parsed, so 403 maps to `provider_error`. Only 401 means the credentials were rejected.
+ */
 export function errorFromStatus(status: number): AdapterError {
   switch (status) {
     case 401:
-    case 403:
       return new AdapterError("auth_expired");
     case 404:
       return new AdapterError("not_found");
