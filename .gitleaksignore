@@ -1,0 +1,6 @@
+# Environment variable reference in the S3 configuration.
+1cb186e690c008237f1ddfae66737f040af6af8d:src/config.ts:generic-api-key:120
+# Synthetic master key used only by the configuration tests.
+1cb186e690c008237f1ddfae66737f040af6af8d:test/config.test.ts:generic-api-key:10
+# Synthetic S3 object path used in attachment storage tests.
+12c71cdfbc2b7c16ed38bee32e97ea5181c60479:test/attachment-core.test.ts:generic-api-key:231
