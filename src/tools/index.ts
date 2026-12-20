@@ -3,6 +3,7 @@ import { z } from "zod";
 import { adapterFor } from "../adapters/index.js";
 import type { Account, AdapterCredentials, MailAdapter, Provider } from "../adapters/types.js";
 import { checkDraft, checkSend } from "../policy/sendPolicy.js";
+import { registerAttachmentTools, type AttachmentToolOptions } from "./attachment.js";
 import { registerReadTools } from "./read.js";
 
 export interface ToolContext {
@@ -19,6 +20,8 @@ export interface ToolDeps {
   adapterFor(provider: Provider): MailAdapter;
   /** Per-account deadline for read tools, in milliseconds. */
   deadlineMs?: number;
+  /** Optional attachment settings. Everything in it, including link mode and its storage, is off unless injected. */
+  attachments?: AttachmentToolOptions;
 }
 
 const addr = z.object({ name: z.string().optional(), email: z.string().email() });
@@ -70,21 +73,7 @@ export function registerTools(server: McpServer, ctx: ToolContext, deps: ToolDep
 
   registerReadTools(server, ctx, deps);
 
-  server.registerTool(
-    "get_attachment",
-    {
-      title: "Get attachment",
-      description: "Attachment as extracted text (default), a short-lived link, or base64 for small files.",
-      inputSchema: {
-        message_id: z.string(),
-        attachment_id: z.string(),
-        mode: z.enum(["text", "link", "base64"]).default("text"),
-        max_bytes: z.number().int().min(1).max(2_000_000).default(200_000),
-      },
-      annotations: { readOnlyHint: true },
-    },
-    async () => fail("not_implemented", "get_attachment arrives in P0 with the file store"),
-  );
+  registerAttachmentTools(server, ctx, deps);
 
   server.registerTool(
     "create_draft",

@@ -5,8 +5,9 @@
  */
 import { AdapterError } from "./errors.js";
 import { isSafeGraphId } from "./m365-query.js";
+import { decodeBase64Bounded } from "../attachments/limits.js";
 import { assertBodyWithinLimit } from "./read.js";
-import type { Address, AttachmentMeta, Message, MessageSummary } from "./types.js";
+import type { Address, AttachmentContent, AttachmentMeta, Message, MessageSummary } from "./types.js";
 
 type Json = Record<string, unknown>;
 
@@ -204,7 +205,7 @@ function toIsoDate(raw: unknown): string | undefined {
 
 const MIME_TYPE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$/;
 
-function toAttachment(raw: unknown): AttachmentMeta | undefined {
+export function toAttachment(raw: unknown): AttachmentMeta | undefined {
   if (!isRecord(raw) || !isSafeGraphId(raw.id)) return undefined;
   const name = cleanLine(raw.name, 255).replace(/[\\/]/g, "_");
   const mime = typeof raw.contentType === "string" ? raw.contentType.trim().toLowerCase() : "";
@@ -304,4 +305,30 @@ export function toFullMessage(accountId: string, raw: unknown, requestedId: stri
 
 export function isRead(raw: unknown): boolean {
   return isRecord(raw) && raw.isRead === true;
+}
+
+// ---------------------------------------------------------------------------
+// Attachment content
+// ---------------------------------------------------------------------------
+
+const FILE_ATTACHMENT = "#microsoft.graph.fileAttachment";
+
+/**
+ * One Graph attachment response as file content. Only a plain file attachment qualifies: embedded items
+ * (`itemAttachment`) and cloud links (`referenceAttachment`) are `unsupported_content`, and a response
+ * that is not an attachment object, or is a different attachment than requested, is a `provider_error`.
+ * Graph's `size` is not used: it can differ from the content length, so the decoded size is what counts,
+ * checked strictly against `maxBytes`.
+ */
+export function toFileAttachmentContent(raw: unknown, requestedAttachmentId: string, maxBytes: number): AttachmentContent {
+  if (!isRecord(raw)) throw bad();
+  const type = raw["@odata.type"];
+  if (typeof type !== "string" || !type.startsWith("#microsoft.graph.")) throw bad();
+  if (type !== FILE_ATTACHMENT) throw new AdapterError("unsupported_content");
+  if (raw.id !== requestedAttachmentId) throw bad();
+  const meta = toAttachment(raw);
+  if (meta === undefined) throw bad();
+
+  const bytes = decodeBase64Bounded(raw.contentBytes, "base64", maxBytes);
+  return { meta: { ...meta, sizeBytes: bytes.length }, bytes };
 }

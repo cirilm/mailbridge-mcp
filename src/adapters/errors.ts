@@ -13,7 +13,8 @@ export type AdapterErrorCode =
   | "rate_limited"
   | "too_large"
   | "provider_error"
-  | "not_implemented";
+  | "not_implemented"
+  | "unsupported_content";
 
 const SAFE_MESSAGES: Readonly<Record<AdapterErrorCode, string>> = {
   auth_expired: "The mailbox credentials are expired or were rejected. Reconnect the account.",
@@ -22,6 +23,7 @@ const SAFE_MESSAGES: Readonly<Record<AdapterErrorCode, string>> = {
   too_large: "The message or provider response exceeds the size limit.",
   provider_error: "The mail provider returned an error or an unusable response.",
   not_implemented: "This operation is not implemented for this provider yet.",
+  unsupported_content: "This attachment cannot be returned in the requested form.",
 };
 
 export class AdapterError extends Error {
