@@ -1,0 +1,134 @@
+/** Provider-neutral mail model shared by all adapters. */
+
+export type Provider = "m365" | "gmail" | "imap";
+export type SendPolicy = "draft_only" | "confirm";
+
+export interface Account {
+  accountId: string;
+  userId: string;
+  provider: Provider;
+  address: string;
+  label: string;
+  mailboxType: "own" | "shared";
+  sendPolicy: SendPolicy;
+  isDefault: boolean;
+  status: "ok" | "reauth_required" | "error";
+}
+
+export interface Address {
+  name?: string;
+  email: string;
+}
+
+export interface AttachmentMeta {
+  attachmentId: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  isInline: boolean;
+}
+
+export interface MessageSummary {
+  /** `<account_id>:<provider_id>` */
+  messageId: string;
+  threadId?: string;
+  accountId: string;
+  folder?: string;
+  from?: Address;
+  to: Address[];
+  date: string; // ISO 8601 UTC
+  subject: string;
+  snippet: string;
+  hasAttachment: boolean;
+  untrusted: true;
+}
+
+export interface Message extends MessageSummary {
+  cc: Address[];
+  bodyText: string;
+  bodyHtml?: string;
+  attachments: AttachmentMeta[];
+  flags: { read: boolean; flagged: boolean };
+}
+
+export interface SearchQuery {
+  query?: string;
+  from?: string;
+  to?: string;
+  subject?: string;
+  since?: string;
+  until?: string;
+  folder?: string;
+  hasAttachment?: boolean;
+  unread?: boolean;
+  limit: number;
+  cursor?: string;
+}
+
+export interface SearchResult {
+  messages: MessageSummary[];
+  nextCursor?: string;
+}
+
+export interface AttachmentContent {
+  meta: AttachmentMeta;
+  bytes: Buffer;
+}
+
+export type AttachmentInput =
+  | { kind: "inline"; filename: string; mimeType: string; contentBase64: string }
+  | { kind: "file_ref"; fileRef: string }
+  | { kind: "source"; sourceMessageId: string; attachmentId: string };
+
+export interface DraftInput {
+  to: Address[];
+  cc?: Address[];
+  bcc?: Address[];
+  subject: string;
+  bodyText?: string;
+  bodyHtml?: string;
+  attachments?: AttachmentInput[];
+  replyToMessageId?: string;
+  forwardMessageId?: string;
+}
+
+export interface Draft {
+  draftId: string;
+  accountId: string;
+  /** Hash of recipients, subject, body and attachment hashes; binds Telegram approvals. */
+  contentHash: string;
+}
+
+/** Credentials handed to an adapter for one call. Never logged. */
+export interface AdapterCredentials {
+  accessToken?: string;
+  imapPassword?: string;
+  username?: string;
+  host?: string;
+  port?: number;
+  smtpHost?: string;
+  smtpPort?: number;
+}
+
+export interface MailAdapter {
+  readonly provider: Provider;
+  search(account: Account, creds: AdapterCredentials, q: SearchQuery): Promise<SearchResult>;
+  getMessage(account: Account, creds: AdapterCredentials, providerId: string): Promise<Message>;
+  getAttachment(
+    account: Account,
+    creds: AdapterCredentials,
+    providerId: string,
+    attachmentId: string,
+  ): Promise<AttachmentContent>;
+  createDraft(account: Account, creds: AdapterCredentials, input: DraftInput): Promise<Draft>;
+  getDraft(account: Account, creds: AdapterCredentials, draftId: string): Promise<Draft>;
+  sendDraft(account: Account, creds: AdapterCredentials, draftId: string): Promise<{ messageId: string }>;
+  health(account: Account, creds: AdapterCredentials): Promise<"ok" | "reauth_required" | "error">;
+}
+
+export class NotImplementedError extends Error {
+  constructor(provider: Provider, op: string) {
+    super(`${provider}: ${op} is not implemented yet`);
+    this.name = "NotImplementedError";
+  }
+}

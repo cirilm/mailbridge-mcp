@@ -1,0 +1,44 @@
+services:
+  app:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://mailbridge:mailbridge@postgres:5432/mailbridge
+      REDIS_URL: redis://valkey:6379
+      S3_ENDPOINT: http://minio:9000
+    ports:
+      - "8080:8080"
+    depends_on: [postgres, valkey, minio]
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: mailbridge
+      POSTGRES_PASSWORD: mailbridge
+      POSTGRES_DB: mailbridge
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  valkey:
+    image: valkey/valkey:8
+    ports:
+      - "127.0.0.1:6379:6379"
+
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-mailbridge}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-mailbridge-dev-secret}
+    volumes:
+      - miniodata:/data
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+
+volumes:
+  pgdata:
+  miniodata:
