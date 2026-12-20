@@ -2,6 +2,22 @@ import { createHash } from "node:crypto";
 import pg from "pg";
 import type { Account } from "../adapters/types.js";
 
+/** An account row found (and locked) while connecting a mailbox. */
+export interface ExistingAccount {
+  accountId: string;
+  provider: string;
+  mailboxType: string;
+  /** Encrypted credential envelope. */
+  credentials: string;
+}
+
+/** What `connectOAuthAccount` should write, decided inside its transaction. */
+export type ConnectPlan =
+  | { kind: "reject" }
+  | { kind: "write"; accountId: string; /** Encrypted envelope, sealed for `accountId`. */ credentials: string };
+
+export type ConnectOutcome = { kind: "rejected" } | { kind: "connected"; accountId: string; created: boolean };
+
 /** All queries are scoped by user_id. Never add a lookup by account_id alone. */
 export class Store {
   constructor(private readonly pool: pg.Pool) {}
@@ -35,6 +51,102 @@ export class Store {
       [userId, accountId],
     );
     return r.rows[0]?.credentials ?? null;
+  }
+
+  /**
+   * Connects an own mailbox of `provider` in one transaction scoped to `userId`.
+   *
+   * The user row is locked first (`FOR NO KEY UPDATE`: concurrent onboarding for the same user queues
+   * up, while rows that merely reference the user stay writable), then the existing account row for
+   * the address, if any. `plan` runs inside the transaction with that locked row and decides what to
+   * write; it must return the existing account's id when there is one. A reconnect keeps the account
+   * id, label, send policy, default flag and recipient rules and only replaces the credentials and
+   * sets the status to `ok`. A new account is `draft_only` and becomes the default when the user has
+   * no account yet.
+   */
+  async connectOAuthAccount(input: {
+    userId: string;
+    provider: "gmail" | "m365";
+    /** Lower-case mailbox address. */
+    address: string;
+    plan(existing: ExistingAccount | null): ConnectPlan;
+  }): Promise<ConnectOutcome> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const user = await client.query("SELECT user_id FROM users WHERE user_id = $1 FOR NO KEY UPDATE", [input.userId]);
+      if (user.rows.length === 0) {
+        await client.query("ROLLBACK");
+        return { kind: "rejected" };
+      }
+      const found = await client.query<{ account_id: string; provider: string; mailbox_type: string; credentials: string }>(
+        "SELECT account_id, provider, mailbox_type, credentials FROM accounts WHERE user_id = $1 AND lower(address) = $2 FOR UPDATE",
+        [input.userId, input.address],
+      );
+      if (found.rows.length > 1) {
+        await client.query("ROLLBACK");
+        return { kind: "rejected" };
+      }
+      const row = found.rows[0];
+      const existing: ExistingAccount | null = row
+        ? {
+            accountId: row.account_id,
+            provider: row.provider,
+            mailboxType: row.mailbox_type,
+            credentials: row.credentials,
+          }
+        : null;
+
+      const plan = input.plan(existing);
+      if (plan.kind === "reject" || (existing !== null && plan.accountId !== existing.accountId)) {
+        await client.query("ROLLBACK");
+        return { kind: "rejected" };
+      }
+
+      let created = false;
+      if (existing !== null) {
+        await client.query(
+          "UPDATE accounts SET credentials = $3, auth_type = 'oauth2', status = 'ok' WHERE user_id = $1 AND account_id = $2",
+          [input.userId, existing.accountId, plan.credentials],
+        );
+      } else {
+        const count = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM accounts WHERE user_id = $1", [input.userId]);
+        await client.query(
+          `INSERT INTO accounts(account_id, user_id, provider, address, label, mailbox_type, auth_type, credentials, send_policy, is_default, status)
+           VALUES ($1, $2, $3, $4, $5, 'own', 'oauth2', $6, 'draft_only', $7, 'ok')`,
+          [plan.accountId, input.userId, input.provider, input.address, input.address, plan.credentials, (count.rows[0]?.n ?? 1) === 0],
+        );
+        created = true;
+      }
+      await client.query("COMMIT");
+      return { kind: "connected", accountId: plan.accountId, created };
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Compare-and-swap of the encrypted credentials: writes `next` only while the row still holds
+   * `expected`. False means someone else (a reconnect or another refresh) changed it first.
+   */
+  async replaceCredentials(userId: string, accountId: string, expected: string, next: string): Promise<boolean> {
+    const r = await this.pool.query(
+      "UPDATE accounts SET credentials = $4 WHERE user_id = $1 AND account_id = $2 AND credentials = $3",
+      [userId, accountId, expected, next],
+    );
+    return (r.rowCount ?? 0) === 1;
+  }
+
+  /** Sets `reauth_required` only while the row still holds the credentials that were rejected, so a stale failure never overwrites a reconnect. */
+  async markReauthRequired(userId: string, accountId: string, expected: string): Promise<boolean> {
+    const r = await this.pool.query(
+      "UPDATE accounts SET status = 'reauth_required' WHERE user_id = $1 AND account_id = $2 AND credentials = $3",
+      [userId, accountId, expected],
+    );
+    return (r.rowCount ?? 0) === 1;
   }
 
   async audit(entry: {
