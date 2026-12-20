@@ -98,6 +98,15 @@ export function buildMessageUrl(account: Account, providerId: string): string {
   return `${urlFor([...mailboxSegments(account), "messages", providerId])}?${params.toString()}`;
 }
 
+/**
+ * `GET …/messages/{id}/attachments/{attachmentId}`: one attachment of exactly this message, content included.
+ * Unusable IDs are `not_found` before any request. The mailbox is `me` or `users/{address}`, never client input.
+ */
+export function buildAttachmentUrl(account: Account, providerId: string, attachmentId: string): string {
+  if (!isSafeGraphId(providerId) || !isSafeGraphId(attachmentId)) throw new AdapterError("not_found");
+  return urlFor([...mailboxSegments(account), "messages", providerId, "attachments", attachmentId]);
+}
+
 // ---------------------------------------------------------------------------
 // Search
 // ---------------------------------------------------------------------------

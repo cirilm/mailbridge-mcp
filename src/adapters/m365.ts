@@ -1,12 +1,14 @@
 import { AdapterError, toAdapterError } from "./errors.js";
-import { buildMessageUrl, buildSearchRequest, nextCursorFor, type PageFilter } from "./m365-query.js";
-import { isRead, toFullMessage, toSummary } from "./m365-normalize.js";
+import { attachmentJsonLimit, resolveMaxBytes } from "../attachments/limits.js";
+import { buildAttachmentUrl, buildMessageUrl, buildSearchRequest, nextCursorFor, type PageFilter } from "./m365-query.js";
+import { isRead, toFileAttachmentContent, toFullMessage, toSummary } from "./m365-normalize.js";
 import { getJson, resolveLimit, type FetchFn, type GetJsonOptions } from "./read.js";
 import {
   NotImplementedError,
   type Account,
   type AdapterCredentials,
   type AttachmentContent,
+  type AttachmentReadOptions,
   type Draft,
   type DraftInput,
   type MailAdapter,
@@ -22,10 +24,10 @@ import {
  * Shared mailboxes are addressed as /users/{address}/... instead of /me/...
  * Attachments > 3 MB must use createUploadSession.
  *
- * Read path (search, getMessage): GET only, against graph.microsoft.com/v1.0 through the shared
+ * Read path (search, getMessage, getAttachment): GET only, against graph.microsoft.com/v1.0 through the shared
  * `getJson`, with the access token supplied per call. Request building is in m365-query.ts (see
  * its header for how mixed search filters are handled), normalization in m365-normalize.ts.
- * Nothing is logged and no attachment content is requested.
+ * Nothing is logged. Attachment content is requested only by getAttachment.
  */
 export class M365Adapter implements MailAdapter {
   readonly provider = "m365" as const;
@@ -36,10 +38,11 @@ export class M365Adapter implements MailAdapter {
     this.fetchImpl = options.fetchImpl;
   }
 
-  private getOptions(signal?: AbortSignal): GetJsonOptions {
+  private getOptions(signal?: AbortSignal, maxBytes?: number): GetJsonOptions {
     const options: GetJsonOptions = {};
     if (this.fetchImpl !== undefined) options.fetchImpl = this.fetchImpl;
     if (signal !== undefined) options.signal = signal;
+    if (maxBytes !== undefined) options.maxBytes = maxBytes;
     return options;
   }
 
@@ -72,9 +75,27 @@ export class M365Adapter implements MailAdapter {
       throw toAdapterError(err);
     }
   }
-  // TODO(P0): GET {base}/messages/{id}/attachments/{attId}/$value
-  async getAttachment(_a: Account, _c: AdapterCredentials, _id: string, _att: string): Promise<AttachmentContent> {
-    throw new NotImplementedError(this.provider, "getAttachment");
+  /**
+   * File attachment content in one bounded `GET {mailbox}/messages/{id}/attachments/{attachmentId}`, for `me` or a
+   * shared mailbox. The provider scopes the attachment to the message in the URL; the response must be a
+   * plain `fileAttachment` with exactly the requested ID. The JSON is cut off at the base64 size of `maxBytes`
+   * plus a fixed overhead before it is buffered, and the decoded size is checked strictly against `maxBytes`.
+   */
+  async getAttachment(
+    account: Account,
+    creds: AdapterCredentials,
+    providerId: string,
+    attachmentId: string,
+    options: AttachmentReadOptions = {},
+  ): Promise<AttachmentContent> {
+    try {
+      const maxBytes = resolveMaxBytes(options.maxBytes);
+      const url = buildAttachmentUrl(account, providerId, attachmentId);
+      const json = await getJson(url, creds.accessToken ?? "", this.getOptions(options.signal, attachmentJsonLimit(maxBytes)));
+      return toFileAttachmentContent(json, attachmentId, maxBytes);
+    } catch (err) {
+      throw toAdapterError(err);
+    }
   }
   // TODO(P1): POST {base}/messages (draft), createReply/createForward; large files via upload session
   async createDraft(_a: Account, _c: AdapterCredentials, _i: DraftInput): Promise<Draft> {

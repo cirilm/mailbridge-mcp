@@ -19,7 +19,8 @@ const MAX_FILENAME_CHARS = 255;
 const MAX_BODY_BYTES = MAX_BODY_CHARS * 4;
 
 const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
-const ATTACHMENT_ID = /^[A-Za-z0-9_.=~+-]{1,2048}$/;
+/** Gmail attachment IDs as accepted in a request path and listed in `get_message`. */
+export const ATTACHMENT_ID = /^[A-Za-z0-9_.=~+-]{1,2048}$/;
 const MIME_TYPE = /^[a-z0-9!#$&^_.+-]{1,127}\/[a-z0-9!#$&^_.+-]{1,127}$/;
 const BASE64URL = /^[A-Za-z0-9_-]*={0,2}$/;
 

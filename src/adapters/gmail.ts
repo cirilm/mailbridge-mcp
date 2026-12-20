@@ -1,6 +1,8 @@
 import { AdapterError, toAdapterError } from "./errors.js";
+import { attachmentJsonLimit, decodeBase64Bounded, resolveMaxBytes } from "../attachments/limits.js";
 import { buildGmailFilters } from "./gmail-query.js";
 import {
+  ATTACHMENT_ID,
   asRecord,
   decodeHtmlEntities,
   decodeMimeWords,
@@ -27,6 +29,7 @@ import {
   type AdapterCredentials,
   type Address,
   type AttachmentContent,
+  type AttachmentReadOptions,
   type Draft,
   type DraftInput,
   type MailAdapter,
@@ -58,7 +61,7 @@ export interface GmailAdapterOptions {
  * Drafts are built as RFC 822 MIME (nodemailer's MailComposer) and sent base64url-encoded.
  * Message size limit: 25 MB including attachments.
  *
- * Implemented: search, getMessage. Both are read-only and accept an AbortSignal. Everything else is still a stub.
+ * Implemented: search, getMessage, getAttachment. All are read-only and accept an AbortSignal. Everything else is still a stub.
  */
 export class GmailAdapter implements MailAdapter {
   readonly provider = "gmail" as const;
@@ -164,9 +167,57 @@ export class GmailAdapter implements MailAdapter {
     }
   }
 
-  // TODO(P0): users.messages.attachments.get
-  async getAttachment(_a: Account, _c: AdapterCredentials, _id: string, _att: string): Promise<AttachmentContent> {
-    throw new NotImplementedError(this.provider, "getAttachment");
+  /**
+   * File attachment content in two bounded reads, both `GET` only:
+   *
+   * 1. `users.messages.get(format=full)`, to confirm that this exact message exists and lists exactly this
+   *    attachment ID (the part tree is walked for metadata, no body is decoded). Gmail may issue different
+   *    attachment IDs for the same part on later reads; an ID that is not in the message now is `not_found`
+   *    and the caller must list the message again.
+   * 2. `users.messages.attachments.get`, whose JSON is cut off at the base64 size of `maxBytes` plus a fixed
+   *    overhead before it is buffered. The decoded size is then checked strictly against `maxBytes` and against
+   *    the size Gmail reports.
+   *
+   * An attached message (`message/rfc822`) is not a plain file and is `unsupported_content`.
+   */
+  async getAttachment(
+    account: Account,
+    creds: AdapterCredentials,
+    providerId: string,
+    attachmentId: string,
+    options: AttachmentReadOptions = {},
+  ): Promise<AttachmentContent> {
+    try {
+      const token = this.authorize(account, creds);
+      if (typeof providerId !== "string" || !ID.test(providerId)) throw new AdapterError("not_found");
+      if (typeof attachmentId !== "string" || !ATTACHMENT_ID.test(attachmentId)) throw new AdapterError("not_found");
+      const maxBytes = resolveMaxBytes(options.maxBytes);
+      const { signal } = options;
+      const messagePath = `/messages/${encodeURIComponent(providerId)}`;
+
+      const message = asRecord(await this.get(`${messagePath}?format=full`, token, signal));
+      const payload = asRecord(message?.payload);
+      if (message === undefined || payload === undefined || message.id !== providerId) throw new AdapterError("provider_error");
+      const meta = readPayload(payload, false).attachments.find((a) => a.attachmentId === attachmentId);
+      if (meta === undefined) throw new AdapterError("not_found");
+      if (meta.mimeType === "message/rfc822") throw new AdapterError("unsupported_content");
+      // The declared size is only a claim, but a declared oversize is refused without a second request.
+      if (meta.sizeBytes > maxBytes) throw new AdapterError("too_large");
+
+      const body = asRecord(
+        await this.get(`${messagePath}/attachments/${encodeURIComponent(attachmentId)}`, token, signal, attachmentJsonLimit(maxBytes)),
+      );
+      if (body === undefined) throw new AdapterError("provider_error");
+      const reported = body.size;
+      if (reported !== undefined && (typeof reported !== "number" || !Number.isSafeInteger(reported) || reported < 0)) {
+        throw new AdapterError("provider_error");
+      }
+      const bytes = decodeBase64Bounded(body.data, "base64url", maxBytes);
+      if (reported !== undefined && reported !== bytes.length) throw new AdapterError("provider_error");
+      return { meta: { ...meta, sizeBytes: bytes.length }, bytes };
+    } catch (err) {
+      throw toAdapterError(err);
+    }
   }
   // TODO(P1): users.drafts.create with raw MIME; keep threadId for replies
   async createDraft(_a: Account, _c: AdapterCredentials, _i: DraftInput): Promise<Draft> {
@@ -193,10 +244,11 @@ export class GmailAdapter implements MailAdapter {
     return token;
   }
 
-  private get(pathAndQuery: string, token: string, signal?: AbortSignal): Promise<unknown> {
+  private get(pathAndQuery: string, token: string, signal?: AbortSignal, maxBytes?: number): Promise<unknown> {
     const options: GetJsonOptions = {};
     if (this.fetchImpl !== undefined) options.fetchImpl = this.fetchImpl;
     if (signal !== undefined) options.signal = signal;
+    if (maxBytes !== undefined) options.maxBytes = maxBytes;
     return getJson(`${BASE}${pathAndQuery}`, token, options);
   }
 }

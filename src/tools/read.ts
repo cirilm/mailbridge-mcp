@@ -49,28 +49,28 @@ const MAX_ACCOUNT_ID_CHARS = 128;
 // Results and errors
 // ---------------------------------------------------------------------------
 
-type ToolErrorCode = AdapterErrorCode | "invalid_request" | "internal_error";
+export type ToolErrorCode = AdapterErrorCode | "invalid_request" | "internal_error" | "link_unavailable" | "storage_error";
 
 const TOOL_MESSAGES = {
   invalid_request: "The request arguments are not valid for this tool.",
   internal_error: "The request could not be completed.",
 } as const;
 
-interface ToolResult {
+export interface ToolResult {
   [key: string]: unknown;
   content: { type: "text"; text: string }[];
   isError?: boolean;
 }
 
-function ok(data: unknown): ToolResult {
+export function ok(data: unknown): ToolResult {
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
 }
 
-function failure(code: ToolErrorCode, message: string, extra: Record<string, unknown> = {}): ToolResult {
+export function failure(code: ToolErrorCode, message: string, extra: Record<string, unknown> = {}): ToolResult {
   return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: code, message, ...extra }) }] };
 }
 
-function failureFrom(err: AdapterError, extra: Record<string, unknown> = {}): ToolResult {
+export function failureFrom(err: AdapterError, extra: Record<string, unknown> = {}): ToolResult {
   return failure(err.code, err.message, extra);
 }
 
@@ -78,12 +78,12 @@ function invalidRequest(detail: string): ToolResult {
   return failure("invalid_request", `${TOOL_MESSAGES.invalid_request} ${detail}`);
 }
 
-function internalError(): ToolResult {
+export function internalError(): ToolResult {
   return failure("internal_error", TOOL_MESSAGES.internal_error);
 }
 
 /** Last line of defence: an unexpected throw becomes the fixed internal error, never its text. */
-async function guarded(run: () => Promise<ToolResult>): Promise<ToolResult> {
+export async function guarded(run: () => Promise<ToolResult>): Promise<ToolResult> {
   try {
     return await run();
   } catch {
@@ -95,14 +95,14 @@ async function guarded(run: () => Promise<ToolResult>): Promise<ToolResult> {
 // Audit
 // ---------------------------------------------------------------------------
 
-type AuditEntry = Parameters<ToolContext["audit"]>[0];
+export type AuditEntry = Parameters<ToolContext["audit"]>[0];
 
-function auditResult(error?: AdapterError): string {
+export function auditResult(error?: AdapterError): string {
   return error ? `error:${error.code}` : "ok";
 }
 
 /** Writes every entry. Returns false when any write fails, so the caller can withhold mail content. */
-async function writeAudit(ctx: ToolContext, entries: readonly AuditEntry[]): Promise<boolean> {
+export async function writeAudit(ctx: ToolContext, entries: readonly AuditEntry[]): Promise<boolean> {
   try {
     await Promise.all(entries.map((entry) => ctx.audit(entry)));
     return true;
@@ -120,7 +120,7 @@ async function ownedAccounts(ctx: ToolContext): Promise<Account[]> {
   return (await ctx.listAccounts()).filter((a) => a.userId === ctx.userId);
 }
 
-async function ownedAccount(ctx: ToolContext, accountId: string): Promise<Account | null> {
+export async function ownedAccount(ctx: ToolContext, accountId: string): Promise<Account | null> {
   const account = await ctx.getAccount(accountId);
   // The row must be the one asked for, as well as the current user's.
   return account !== null && account.userId === ctx.userId && account.accountId === accountId ? account : null;
@@ -145,23 +145,41 @@ function belongsTo(account: Account, messageId: unknown): messageId is string {
  * provider request, so a slow step such as credential resolution cannot trigger a request after the
  * caller has been answered. The signal is aborted when the deadline passes, so requests already in
  * flight are cancelled and queued ones are not started. It holds no listeners of ours afterwards.
+ *
+ * `caller` is the cancellation of the whole request (for example MCP `notifications/cancelled`). It
+ * ends the work exactly like the deadline: the signal is aborted and the result is `provider_error`.
+ * A `caller` that is already aborted never starts `work`.
  */
-function withDeadline<T>(work: (expired: () => boolean, signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+export function withDeadline<T>(
+  work: (expired: () => boolean, signal: AbortSignal) => Promise<T>,
+  ms: number,
+  caller?: AbortSignal,
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    if (caller?.aborted) {
+      reject(new AdapterError("provider_error"));
+      return;
+    }
     const controller = new AbortController();
     let late = false;
-    const timer = setTimeout(() => {
+    const stop = (): void => {
       late = true;
       controller.abort();
       reject(new AdapterError("provider_error"));
-    }, ms);
+    };
+    const timer = setTimeout(stop, ms);
+    caller?.addEventListener("abort", stop, { once: true });
+    const finish = (): void => {
+      clearTimeout(timer);
+      caller?.removeEventListener("abort", stop);
+    };
     work(() => late, controller.signal).then(
       (value) => {
-        clearTimeout(timer);
+        finish();
         resolve(value);
       },
       (err: unknown) => {
-        clearTimeout(timer);
+        finish();
         reject(err);
       },
     );
@@ -418,7 +436,7 @@ async function searchMessages(ctx: ToolContext, deps: ToolDeps, args: SearchArgs
   return ok({ messages, accounts, partial: failed.length > 0 || skipped.length > 0 });
 }
 
-async function noMatchingAccount(ctx: ToolContext, tool: string): Promise<ToolResult> {
+export async function noMatchingAccount(ctx: ToolContext, tool: string): Promise<ToolResult> {
   const error = new AdapterError("not_found");
   if (!(await writeAudit(ctx, [{ tool, result: auditResult(error) }]))) return internalError();
   return failureFrom(error);

@@ -872,9 +872,8 @@ describe("credentials and errors", () => {
     for (const spy of spies) expect(spy).not.toHaveBeenCalled();
   });
 
-  it("leaves attachment download and write operations unimplemented", async () => {
+  it("leaves write operations unimplemented", async () => {
     const a = new M365Adapter();
-    await expect(a.getAttachment(own, creds, MSG_ID, "AAMkAttach1=")).rejects.toMatchObject({ name: "NotImplementedError" });
     await expect(a.createDraft(own, creds, { to: [], subject: "x" })).rejects.toMatchObject({ name: "NotImplementedError" });
     await expect(a.sendDraft(own, creds, "d")).rejects.toMatchObject({ name: "NotImplementedError" });
   });

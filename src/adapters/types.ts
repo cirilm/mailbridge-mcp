@@ -75,6 +75,18 @@ export interface AttachmentContent {
   bytes: Buffer;
 }
 
+/** Bounds for one attachment read. Both are optional so older callers stay bounded by the defaults. */
+export interface AttachmentReadOptions {
+  /** Caller cancellation for the whole read. Once aborted, an adapter makes no further provider request and fails. */
+  signal?: AbortSignal;
+  /**
+   * Strict cap on the decoded attachment size in bytes (1 to MAX_ATTACHMENT_BYTES, default MAX_ATTACHMENT_BYTES).
+   * The provider response stream is cut off by a cap derived from it before anything is buffered; more than
+   * `maxBytes` decoded bytes is `too_large`, never a truncated result.
+   */
+  maxBytes?: number;
+}
+
 export type AttachmentInput =
   | { kind: "inline"; filename: string; mimeType: string; contentBase64: string }
   | { kind: "file_ref"; fileRef: string }
@@ -118,11 +130,17 @@ export interface MailAdapter {
    */
   search(account: Account, creds: AdapterCredentials, q: SearchQuery, signal?: AbortSignal): Promise<SearchResult>;
   getMessage(account: Account, creds: AdapterCredentials, providerId: string, signal?: AbortSignal): Promise<Message>;
+  /**
+   * File attachments only. Verifies that `attachmentId` belongs to exactly the message `providerId` and fails
+   * with `not_found` otherwise, `unsupported_content` for anything that is not a plain file (embedded
+   * messages, cloud references) and `too_large` above `options.maxBytes`.
+   */
   getAttachment(
     account: Account,
     creds: AdapterCredentials,
     providerId: string,
     attachmentId: string,
+    options?: AttachmentReadOptions,
   ): Promise<AttachmentContent>;
   createDraft(account: Account, creds: AdapterCredentials, input: DraftInput): Promise<Draft>;
   getDraft(account: Account, creds: AdapterCredentials, draftId: string): Promise<Draft>;

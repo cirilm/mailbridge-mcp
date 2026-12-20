@@ -581,7 +581,6 @@ describe("credentials and account checks", () => {
 
   it("keeps the other operations unimplemented", async () => {
     const adapter = new GmailAdapter();
-    await expect(adapter.getAttachment(account(), CREDS, "abc123", "att")).rejects.toBeInstanceOf(NotImplementedError);
     await expect(adapter.health(account(), CREDS)).rejects.toBeInstanceOf(NotImplementedError);
   });
 });
