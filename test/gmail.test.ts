@@ -11,7 +11,7 @@ import {
   htmlToText,
   parseAddressList,
 } from "../src/adapters/gmail-mime.js";
-import { buildGmailFilters, toEpochSeconds } from "../src/adapters/gmail-query.js";
+import { buildGmailFilters } from "../src/adapters/gmail-query.js";
 import { MAX_BODY_CHARS, MAX_PROVIDER_JSON_BYTES, decodeCursor, type FetchFn } from "../src/adapters/read.js";
 import { NotImplementedError, type Account, type AdapterCredentials, type SearchQuery } from "../src/adapters/types.js";
 
@@ -227,7 +227,7 @@ describe("Gmail search requests", () => {
     const params = listUrl(f).searchParams;
     expect(params.get("q")).toBe(
       '"invoice" "2024" from:"alice@example.com" to:"bob@example.com" subject:"Q4 report" ' +
-        "after:1767225600 before:1769941800 has:attachment -is:unread",
+        "after:1767225599 before:1769941801 has:attachment -is:unread",
     );
     expect(params.get("labelIds")).toBe("INBOX");
     expect(params.get("maxResults")).toBe("7");
@@ -311,8 +311,15 @@ describe("Gmail search requests", () => {
     }
   });
 
-  it("returns at most `limit` messages even if Gmail returns more", async () => {
-    const ids = Array.from({ length: 30 }, (_, i) => `m${i}`);
+  it("rejects a list with more IDs than the limit instead of cutting it, and fetches no details", async () => {
+    const ids = Array.from({ length: 6 }, (_, i) => `m${i}`);
+    const f = searchRouter(ids, "NEXT");
+    expect(await codeOf(new GmailAdapter({ fetchImpl: f }).search(account(), CREDS, query({ limit: 5 })))).toBe("provider_error");
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts a list with exactly the limit", async () => {
+    const ids = Array.from({ length: 5 }, (_, i) => `m${i}`);
     const f = searchRouter(ids);
     const result = await new GmailAdapter({ fetchImpl: f }).search(account(), CREDS, query({ limit: 5 }));
     expect(result.messages).toHaveLength(5);
@@ -320,28 +327,48 @@ describe("Gmail search requests", () => {
   });
 });
 
-describe("epoch dates", () => {
-  it("converts dates and date-times, treating missing offsets as UTC", () => {
-    expect(toEpochSeconds("2026-01-01")).toBe(1767225600);
-    expect(toEpochSeconds("2026-01-01T00:00:00Z")).toBe(1767225600);
-    expect(toEpochSeconds("2026-01-01T00:00")).toBe(1767225600);
-    expect(toEpochSeconds("2026-01-01T00:00:00.999")).toBe(1767225600);
-    expect(toEpochSeconds("2026-06-01T12:00:00+02:00")).toBe(toEpochSeconds("2026-06-01T10:00:00Z"));
-    expect(toEpochSeconds("1970-01-01")).toBe(0);
+describe("date bounds", () => {
+  const dayQuery = (over: Partial<SearchQuery>): SearchQuery => query(over);
+
+  it("sends after one second early and before as the exclusive end: a date-only until covers its whole UTC day", () => {
+    // 2026-03-05 UTC is 1772668800 .. 1772755199.
+    expect(buildGmailFilters(dayQuery({ since: "2026-03-05", until: "2026-03-05" })).q).toBe("after:1772668799 before:1772755200");
+    expect(buildGmailFilters(dayQuery({ until: "2026-03-05T10:00:00Z" })).q).toBe("before:1772704801");
+    expect(buildGmailFilters(dayQuery({ since: "2026-03-05T12:00:00+02:00" })).q).toBe("after:1772704799");
+    expect(buildGmailFilters(dayQuery({ since: "1970-01-01" })).q).toBe("after:0");
   });
 
-  it("rejects anything that is not a real ISO 8601 date, before any request", async () => {
-    for (const bad of ["yesterday", "2026-1-1", "2026-02-30", "2026-13-01", "2026-01-01T25:00:00Z", "1969-12-31", "", "1767225600"]) {
-      expect(() => toEpochSeconds(bad), bad).toThrow(AdapterError);
+  it("rejects dates the shared parser rejects, including a date-time without an offset and an empty range", () => {
+    for (const bad of ["2026-03-05T10:00", "", " 2026-03-05", "2026-02-30", "1969-12-31", "yesterday"]) {
+      expect(() => buildGmailFilters(dayQuery({ since: bad })), bad).toThrow(AdapterError);
+      expect(() => buildGmailFilters(dayQuery({ until: bad })), bad).toThrow(AdapterError);
     }
+    expect(() => buildGmailFilters(dayQuery({ since: "2026-03-06", until: "2026-03-05" }))).toThrow(AdapterError);
+  });
+
+  it("fails before any request on an unusable date", async () => {
     const f = searchRouter([]);
-    expect(await codeOf(new GmailAdapter({ fetchImpl: f }).search(account(), CREDS, query({ since: "2026-02-30" })))).toBe(
-      "provider_error",
-    );
-    expect(await codeOf(new GmailAdapter({ fetchImpl: f }).search(account(), CREDS, query({ until: "x" })))).toBe(
-      "provider_error",
-    );
+    for (const over of [{ since: "2026-02-30" }, { until: "x" }, { since: "2026-03-05T10:00" }]) {
+      expect(await codeOf(new GmailAdapter({ fetchImpl: f }).search(account(), CREDS, query(over)))).toBe("provider_error");
+    }
     expect(f).not.toHaveBeenCalled();
+  });
+
+  it("enforces the exact bounds on returned messages, whatever Gmail's own boundary does", async () => {
+    const at = (iso: string) => String(Date.parse(iso));
+    const dates: Record<string, string> = {
+      early: at("2026-03-05T09:59:59.999Z"),
+      first: at("2026-03-05T10:00:00.000Z"),
+      last: at("2026-03-05T10:30:00.900Z"),
+      late: at("2026-03-05T10:30:01.000Z"),
+    };
+    const f = searchRouter(Object.keys(dates), undefined, (id) => json(metaMessage(id, { internalDate: dates[id] })));
+    const result = await new GmailAdapter({ fetchImpl: f }).search(
+      account(),
+      CREDS,
+      query({ since: "2026-03-05T10:00:00Z", until: "2026-03-05T10:30:00Z" }),
+    );
+    expect(result.messages.map((m) => m.messageId)).toEqual(["acc1:first", "acc1:last"]);
   });
 });
 

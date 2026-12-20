@@ -112,8 +112,12 @@ export interface AdapterCredentials {
 
 export interface MailAdapter {
   readonly provider: Provider;
-  search(account: Account, creds: AdapterCredentials, q: SearchQuery): Promise<SearchResult>;
-  getMessage(account: Account, creds: AdapterCredentials, providerId: string): Promise<Message>;
+  /**
+   * `signal` is caller cancellation for the whole read, separate from the search query and from the
+   * per-request deadline. Once aborted, an adapter makes no further provider request and fails.
+   */
+  search(account: Account, creds: AdapterCredentials, q: SearchQuery, signal?: AbortSignal): Promise<SearchResult>;
+  getMessage(account: Account, creds: AdapterCredentials, providerId: string, signal?: AbortSignal): Promise<Message>;
   getAttachment(
     account: Account,
     creds: AdapterCredentials,

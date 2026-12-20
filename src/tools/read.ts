@@ -14,6 +14,8 @@ import {
   MAX_BODY_CHARS,
   MAX_CURSOR_CHARS,
   assertBodyWithinLimit,
+  dateBounds,
+  parseReadDate,
   resolveLimit,
 } from "../adapters/read.js";
 import type {
@@ -138,17 +140,22 @@ function belongsTo(account: Account, messageId: unknown): messageId is string {
 
 /**
  * Rejects with `provider_error` when `work` is not done in time. The late outcome is ignored.
- * `work` receives `expired()`, which it must check before starting any provider request, so a slow
- * step such as credential resolution cannot trigger a request after the caller has been answered.
+ *
+ * `work` receives `expired()` and an AbortSignal. It must check `expired()` before starting any
+ * provider request, so a slow step such as credential resolution cannot trigger a request after the
+ * caller has been answered. The signal is aborted when the deadline passes, so requests already in
+ * flight are cancelled and queued ones are not started. It holds no listeners of ours afterwards.
  */
-function withDeadline<T>(work: (expired: () => boolean) => Promise<T>, ms: number): Promise<T> {
+function withDeadline<T>(work: (expired: () => boolean, signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
+    const controller = new AbortController();
     let late = false;
     const timer = setTimeout(() => {
       late = true;
+      controller.abort();
       reject(new AdapterError("provider_error"));
     }, ms);
-    work(() => late).then(
+    work(() => late, controller.signal).then(
       (value) => {
         clearTimeout(timer);
         resolve(value);
@@ -176,30 +183,16 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) 
 // Input checks
 // ---------------------------------------------------------------------------
 
-const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
-
-/** Epoch milliseconds of an ISO 8601 date or date-time, or undefined when it is not a real one. */
-function parseIsoDate(value: string): number | undefined {
-  const match = ISO_DATE.exec(value);
-  if (match === null) return undefined;
-  const [, year, month, day] = match;
-  const instant = Date.parse(value);
-  if (Number.isNaN(instant)) return undefined;
-  const calendar = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
-  return calendar.getUTCFullYear() === Number(year) &&
-    calendar.getUTCMonth() === Number(month) - 1 &&
-    calendar.getUTCDate() === Number(day)
-    ? instant
-    : undefined;
-}
-
+/** Same parser as the adapters (`parseReadDate`, `dateBounds`), so a date valid here is valid for every provider. */
 function checkDateRange(since?: string, until?: string): string | undefined {
-  const from = since === undefined ? undefined : parseIsoDate(since);
-  const to = until === undefined ? undefined : parseIsoDate(until);
-  if ((since !== undefined && from === undefined) || (until !== undefined && to === undefined)) {
-    return "since and until must be ISO 8601 dates or date-times.";
+  if ((since !== undefined && parseReadDate(since) === undefined) || (until !== undefined && parseReadDate(until) === undefined)) {
+    return "since and until must be ISO 8601 dates, or date-times with a Z or +hh:mm offset, from 1970 on.";
   }
-  if (from !== undefined && to !== undefined && from > to) return "since must not be after until.";
+  try {
+    dateBounds(since, until);
+  } catch {
+    return "since must not be after until.";
+  }
   return undefined;
 }
 
@@ -332,10 +325,10 @@ async function searchOne(
 ): Promise<SearchOutcome> {
   try {
     const result = await withDeadline(
-      async (expired) => {
+      async (expired, signal) => {
         const creds = await ctx.credentialsFor(account);
         if (expired()) throw new AdapterError("provider_error");
-        return deps.adapterFor(account.provider).search(account, creds, { ...query });
+        return deps.adapterFor(account.provider).search(account, creds, { ...query }, signal);
       },
       deps.deadlineMs ?? ACCOUNT_DEADLINE_MS,
     );
@@ -485,10 +478,10 @@ async function getMessage(ctx: ToolContext, deps: ToolDeps, args: GetMessageArgs
   let data: Record<string, unknown> | undefined;
   let error: AdapterError | undefined;
   try {
-    data = await withDeadline(async (expired) => {
+    data = await withDeadline(async (expired, signal) => {
       const creds = await ctx.credentialsFor(account);
       if (expired()) throw new AdapterError("provider_error");
-      const msg = await deps.adapterFor(account.provider).getMessage(account, creds, parts.providerId);
+      const msg = await deps.adapterFor(account.provider).getMessage(account, creds, parts.providerId, signal);
       return messageOut(account, msg, args, args.message_id);
     }, deps.deadlineMs ?? ACCOUNT_DEADLINE_MS);
   } catch (err) {
@@ -524,8 +517,8 @@ export function registerReadTools(server: McpServer, ctx: ToolContext, deps: Too
         from: z.string().max(MAX_FILTER_CHARS).optional(),
         to: z.string().max(MAX_FILTER_CHARS).optional(),
         subject: z.string().max(MAX_FILTER_CHARS).optional(),
-        since: z.string().max(MAX_DATE_CHARS).describe("ISO 8601 date or date-time").optional(),
-        until: z.string().max(MAX_DATE_CHARS).describe("ISO 8601 date or date-time").optional(),
+        since: z.string().max(MAX_DATE_CHARS).describe("Inclusive start, UTC whole seconds: YYYY-MM-DD, or a date-time with a Z or +hh:mm offset").optional(),
+        until: z.string().max(MAX_DATE_CHARS).describe("Inclusive end, UTC whole seconds: a date covers that whole UTC day, a date-time up to that second").optional(),
         folder: z.string().max(MAX_FILTER_CHARS).optional(),
         has_attachment: z.boolean().optional(),
         unread: z.boolean().optional(),

@@ -244,7 +244,6 @@ describe("search parameters", () => {
   it.each(["yesterday", "2026-02-30", "2026-13-01", "2026-1-1", "2026-01-01T10:00", "2026-01-01T25:00:00Z", "", "2026-01-01; drop"])(
     "rejects an unusable date %j before any request",
     async (since) => {
-      if (since === "") return; // an empty value means "no bound"
       const f = fakeFetch(() => json({ value: [] }));
       await expect(codeOf(adapterWith(f).search(own, creds, { ...base, since }))).resolves.toBe("provider_error");
       await expect(codeOf(adapterWith(f).search(own, creds, { ...base, until: since }))).resolves.toBe("provider_error");

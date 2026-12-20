@@ -11,12 +11,15 @@ import {
 } from "./gmail-mime.js";
 import {
   GMAIL_CONCURRENCY,
+  dateBounds,
   decodeCursor,
   encodeCursor,
   getJson,
   resolveLimit,
   type CursorScope,
   type FetchFn,
+  type GetJsonOptions,
+  type DateBounds,
 } from "./read.js";
 import {
   NotImplementedError,
@@ -55,7 +58,7 @@ export interface GmailAdapterOptions {
  * Drafts are built as RFC 822 MIME (nodemailer's MailComposer) and sent base64url-encoded.
  * Message size limit: 25 MB including attachments.
  *
- * Implemented: search, getMessage. Both are read-only. Everything else is still a stub.
+ * Implemented: search, getMessage. Both are read-only and accept an AbortSignal. Everything else is still a stub.
  */
 export class GmailAdapter implements MailAdapter {
   readonly provider = "gmail" as const;
@@ -65,12 +68,16 @@ export class GmailAdapter implements MailAdapter {
     this.fetchImpl = options.fetchImpl;
   }
 
-  /** users.messages.list (IDs) then users.messages.get(format=metadata), at most 5 requests in flight. */
-  async search(account: Account, creds: AdapterCredentials, q: SearchQuery): Promise<SearchResult> {
+  /**
+   * users.messages.list (IDs) then users.messages.get(format=metadata), at most 5 requests in flight.
+   * Aborting `signal` stops the active requests and starts no queued detail request.
+   */
+  async search(account: Account, creds: AdapterCredentials, q: SearchQuery, signal?: AbortSignal): Promise<SearchResult> {
     try {
       const token = this.authorize(account, creds);
       const limit = resolveLimit(q.limit);
       const filters = buildGmailFilters(q);
+      const bounds = dateBounds(q.since, q.until);
       const scope: CursorScope = { provider: "gmail", accountId: account.accountId, query: q };
       const continuation = q.cursor === undefined ? undefined : decodeCursor(q.cursor, scope);
 
@@ -80,10 +87,12 @@ export class GmailAdapter implements MailAdapter {
       if (filters.includeSpamTrash) params.set("includeSpamTrash", "true");
       if (continuation !== undefined) params.set("pageToken", continuation.value);
 
-      const list = asRecord(await this.get(`/messages?${params.toString()}`, token));
+      const list = asRecord(await this.get(`/messages?${params.toString()}`, token, signal));
       if (list === undefined) throw new AdapterError("provider_error");
       if (list.messages !== undefined && !Array.isArray(list.messages)) throw new AdapterError("provider_error");
-      const entries = ((list.messages as unknown[] | undefined) ?? []).slice(0, limit);
+      const entries = (list.messages as unknown[] | undefined) ?? [];
+      // More IDs than `maxResults` is unusable: cutting the list would make `nextPageToken` skip the extras.
+      if (entries.length > limit) throw new AdapterError("provider_error");
       const ids = entries.map((entry) => {
         const id = asRecord(entry)?.id;
         if (typeof id !== "string" || !ID.test(id)) throw new AdapterError("provider_error");
@@ -97,19 +106,32 @@ export class GmailAdapter implements MailAdapter {
         nextCursor = encodeCursor(scope, { kind: "pageToken", value: nextPageToken });
       }
 
-      const found = await mapBounded(ids, GMAIL_CONCURRENCY, async (id) => {
-        try {
-          const detail = new URLSearchParams({ format: "metadata" });
-          for (const name of SUMMARY_HEADERS) detail.append("metadataHeaders", name);
-          return toSummary(account, await this.get(`/messages/${encodeURIComponent(id)}?${detail.toString()}`, token), id, q);
-        } catch (err) {
-          // A message deleted between the list and the detail request is skipped, not an error.
-          if (toAdapterError(err).code === "not_found") return undefined;
-          throw err;
-        }
-      });
+      const found = await mapBounded(
+        ids,
+        GMAIL_CONCURRENCY,
+        async (id) => {
+          try {
+            const detail = new URLSearchParams({ format: "metadata" });
+            for (const name of SUMMARY_HEADERS) detail.append("metadataHeaders", name);
+            return toSummary(
+              account,
+              await this.get(`/messages/${encodeURIComponent(id)}?${detail.toString()}`, token, signal),
+              id,
+              q,
+            );
+          } catch (err) {
+            // A message deleted between the list and the detail request is skipped, not an error.
+            if (toAdapterError(err).code === "not_found") return undefined;
+            throw err;
+          }
+        },
+        () => signal?.aborted === true,
+      );
+      if (signal?.aborted) throw new AdapterError("provider_error");
 
-      const result: SearchResult = { messages: found.filter((m): m is MessageSummary => m !== undefined) };
+      const result: SearchResult = {
+        messages: found.filter((m): m is MessageSummary => m !== undefined && withinBounds(m.date, bounds)),
+      };
       if (nextCursor !== undefined) result.nextCursor = nextCursor;
       return result;
     } catch (err) {
@@ -118,12 +140,12 @@ export class GmailAdapter implements MailAdapter {
   }
 
   /** users.messages.get(format=full), walking the payload tree. Attachment content is never fetched. */
-  async getMessage(account: Account, creds: AdapterCredentials, providerId: string): Promise<Message> {
+  async getMessage(account: Account, creds: AdapterCredentials, providerId: string, signal?: AbortSignal): Promise<Message> {
     try {
       const token = this.authorize(account, creds);
       if (typeof providerId !== "string" || !ID.test(providerId)) throw new AdapterError("not_found");
 
-      const raw = await this.get(`/messages/${encodeURIComponent(providerId)}?format=full`, token);
+      const raw = await this.get(`/messages/${encodeURIComponent(providerId)}?format=full`, token, signal);
       const common = parseCommon(raw, providerId);
       const content = readPayload(common.payload, true);
       const summary = summaryFields(account, common, content.attachments.some((a) => !a.isInline));
@@ -171,18 +193,41 @@ export class GmailAdapter implements MailAdapter {
     return token;
   }
 
-  private get(pathAndQuery: string, token: string): Promise<unknown> {
-    return getJson(`${BASE}${pathAndQuery}`, token, this.fetchImpl === undefined ? {} : { fetchImpl: this.fetchImpl });
+  private get(pathAndQuery: string, token: string, signal?: AbortSignal): Promise<unknown> {
+    const options: GetJsonOptions = {};
+    if (this.fetchImpl !== undefined) options.fetchImpl = this.fetchImpl;
+    if (signal !== undefined) options.signal = signal;
+    return getJson(`${BASE}${pathAndQuery}`, token, options);
   }
 }
 
-/** Runs `fn` over `items` with at most `limit` calls in flight. Results keep input order; the first failure stops new work. */
-async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+/**
+ * Exact date check on a summary date. The list query is only approximate at the second, so the bounds
+ * (`since` inclusive, `until` inclusive to its second or whole day) are enforced on what comes back.
+ */
+function withinBounds(date: string, bounds: DateBounds): boolean {
+  const ms = Date.parse(date);
+  if (bounds.sinceSec !== undefined && ms < bounds.sinceSec * 1000) return false;
+  if (bounds.untilExclusiveSec !== undefined && ms >= bounds.untilExclusiveSec * 1000) return false;
+  return true;
+}
+
+/**
+ * Runs `fn` over `items` with at most `limit` calls in flight. Results keep input order; the first failure
+ * or `stopped()` stops new work. With `stopped()` true, unstarted items stay `undefined`: the caller must
+ * treat that as a failure.
+ */
+async function mapBounded<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+  stopped: () => boolean = () => false,
+): Promise<R[]> {
   const results: R[] = new Array<R>(items.length);
   let next = 0;
   let failure: { error: unknown } | undefined;
   const worker = async (): Promise<void> => {
-    while (failure === undefined) {
+    while (failure === undefined && !stopped()) {
       const index = next++;
       if (index >= items.length) return;
       try {

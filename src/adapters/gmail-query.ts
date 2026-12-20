@@ -2,9 +2,10 @@
  * Gmail search query construction.
  *
  * Every caller-supplied value ends up inside a double-quoted Gmail phrase, so it can never be read as
- * an operator, a group or a label scope. Dates become epoch seconds. Nothing here makes a request.
+ * an operator, a group or a label scope. Dates become epoch seconds (see `dateBounds` in read.ts for their meaning). Nothing here makes a request.
  */
 import { AdapterError } from "./errors.js";
+import { dateBounds } from "./read.js";
 import type { SearchQuery } from "./types.js";
 
 /** Longest accepted free-text query and structured value, in characters. Longer input is rejected, not cut. */
@@ -50,28 +51,6 @@ function phrase(value: string | undefined, maxChars: number): string | undefined
   return text === "" ? undefined : `"${text}"`;
 }
 
-const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})?)?$/;
-
-/**
- * ISO 8601 date or date-time to epoch seconds. A date or a date-time without an offset is UTC.
- * Anything else, an impossible calendar date, or a time before 1970 is rejected.
- */
-export function toEpochSeconds(value: string): number {
-  const m = typeof value === "string" ? ISO_DATE.exec(value.trim()) : null;
-  if (m === null) throw new AdapterError("provider_error");
-  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
-  const probe = new Date(Date.UTC(year, month - 1, day));
-  // Date.parse rolls 30 February over to March, so check the calendar date ourselves.
-  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) {
-    throw new AdapterError("provider_error");
-  }
-  const hasTime = m[4] !== undefined;
-  const iso = hasTime ? `${value.trim()}${m[7] === undefined ? "Z" : ""}` : `${m[1]}-${m[2]}-${m[3]}T00:00:00Z`;
-  const ms = Date.parse(iso);
-  if (Number.isNaN(ms) || ms < 0) throw new AdapterError("provider_error");
-  return Math.floor(ms / 1000);
-}
-
 /** Free text: each whitespace-separated word becomes its own quoted phrase, so words are ANDed and literal. */
 function freeText(value: string | undefined): string[] {
   if (value === undefined) return [];
@@ -104,8 +83,11 @@ export function buildGmailFilters(query: SearchQuery): GmailFilters {
   const subject = phrase(query.subject, MAX_FIELD_CHARS);
   if (subject !== undefined) terms.push(`subject:${subject}`);
 
-  if (query.since !== undefined) terms.push(`after:${toEpochSeconds(query.since)}`);
-  if (query.until !== undefined) terms.push(`before:${toEpochSeconds(query.until)}`);
+  // Gmail's own `after:`/`before:` boundaries are not documented to the second, so the query is widened by
+  // one second at the start and the adapter enforces the exact bounds on every returned message.
+  const bounds = dateBounds(query.since, query.until);
+  if (bounds.sinceSec !== undefined) terms.push(`after:${Math.max(0, bounds.sinceSec - 1)}`);
+  if (bounds.untilExclusiveSec !== undefined) terms.push(`before:${bounds.untilExclusiveSec}`);
 
   const folder = folderFilter(query.folder);
   if (folder.term !== undefined) terms.push(folder.term);

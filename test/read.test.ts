@@ -8,9 +8,11 @@ import {
   MAX_CURSOR_CHARS,
   MAX_PAGE_SIZE,
   assertBodyWithinLimit,
+  dateBounds,
   decodeCursor,
   encodeCursor,
   getJson,
+  parseReadDate,
   resolveLimit,
   type Continuation,
   type CursorScope,
@@ -335,6 +337,152 @@ describe("getJson", () => {
   });
 });
 
+describe("getJson caller cancellation", () => {
+  it("makes no request when the signal is already aborted", async () => {
+    const fetchImpl = fetchReturning(() => jsonResponse({}));
+    const controller = new AbortController();
+    controller.abort();
+    await expect(codeOf(getJson(GMAIL_URL, TOKEN, { fetchImpl, signal: controller.signal }))).resolves.toBe("provider_error");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("aborts the request in flight, fails with provider_error and removes its listener", async () => {
+    const controller = new AbortController();
+    const remove = vi.spyOn(controller.signal, "removeEventListener");
+    let requestSignal: AbortSignal | null | undefined;
+    const fetchImpl = vi.fn<FetchFn>(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          requestSignal = init.signal;
+          init.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+    );
+    const pending = codeOf(getJson(GMAIL_URL, TOKEN, { fetchImpl, signal: controller.signal, deadlineMs: 60_000 }));
+    await Promise.resolve();
+    expect(requestSignal?.aborted).toBe(false);
+    controller.abort();
+    await expect(pending).resolves.toBe("provider_error");
+    expect(requestSignal?.aborted).toBe(true);
+    expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
+  });
+
+  it("cancels a body that is still streaming", async () => {
+    const controller = new AbortController();
+    let cancelled = false;
+    const fetchImpl = fetchReturning(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(new TextEncoder().encode("{"));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { status: 200 },
+        ),
+    );
+    const pending = codeOf(getJson(GMAIL_URL, TOKEN, { fetchImpl, signal: controller.signal, deadlineMs: 60_000 }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    await expect(pending).resolves.toBe("provider_error");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(cancelled).toBe(true);
+  });
+
+  it("removes its listener after success and after a provider error, and ignores a later abort", async () => {
+    for (const status of [200, 500]) {
+      const controller = new AbortController();
+      const remove = vi.spyOn(controller.signal, "removeEventListener");
+      const fetchImpl = fetchReturning(() => jsonResponse({ ok: true }, { status }));
+      await getJson(GMAIL_URL, TOKEN, { fetchImpl, signal: controller.signal }).catch(() => undefined);
+      expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
+      expect(() => controller.abort()).not.toThrow();
+    }
+  });
+
+  it("still enforces the request deadline when a signal is given", async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn<FetchFn>((_url, init) => new Promise<Response>((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new Error("x")))));
+    await expect(codeOf(getJson(GMAIL_URL, TOKEN, { fetchImpl, signal: controller.signal, deadlineMs: 20 }))).resolves.toBe(
+      "provider_error",
+    );
+  });
+});
+
+describe("date bounds", () => {
+  const day = (iso: string): number => Date.parse(iso) / 1000;
+
+  it("reads dates and date-times with offsets at whole-second UTC precision", () => {
+    expect(parseReadDate("2026-03-05")).toEqual({ seconds: day("2026-03-05T00:00:00Z"), dateOnly: true });
+    expect(parseReadDate("2026-03-05T10:00:00Z")).toEqual({ seconds: day("2026-03-05T10:00:00Z"), dateOnly: false });
+    expect(parseReadDate("2026-03-05T10:00Z")?.seconds).toBe(day("2026-03-05T10:00:00Z"));
+    expect(parseReadDate("2026-03-05T10:00:00.999Z")?.seconds).toBe(day("2026-03-05T10:00:00Z"));
+    expect(parseReadDate("2026-03-05T10:00:00.123456789Z")?.seconds).toBe(day("2026-03-05T10:00:00Z"));
+    expect(parseReadDate("2026-03-05T12:00:00+02:00")?.seconds).toBe(day("2026-03-05T10:00:00Z"));
+    expect(parseReadDate("2026-03-05T03:30:00-05:30")?.seconds).toBe(day("2026-03-05T09:00:00Z"));
+    expect(parseReadDate("1970-01-01")?.seconds).toBe(0);
+  });
+
+  it.each([
+    "",
+    " 2026-03-05",
+    "2026-03-05 ",
+    "2026-3-5",
+    "20260305",
+    "2026-02-30",
+    "2026-13-01",
+    "2026-00-10",
+    "2026-03-05T10:00",
+    "2026-03-05T10:00:00",
+    "2026-03-05T24:00:00Z",
+    "2026-03-05T10:60:00Z",
+    "2026-03-05T10:00:60Z",
+    "2026-03-05T10:00:00+24:00",
+    "2026-03-05T10:00:00+02",
+    "2026-03-05T10:00:00 Z",
+    "1969-12-31",
+    "1970-01-01T00:00:00+01:00",
+    "9999-01-01",
+    "yesterday",
+    "1767225600",
+  ])("rejects %j", (value) => {
+    expect(parseReadDate(value)).toBeUndefined();
+    expect(codeOfSync(() => dateBounds(value))).toBe("provider_error");
+    expect(codeOfSync(() => dateBounds(undefined, value))).toBe("provider_error");
+  });
+
+  it("is inclusive at both ends: a date-only until covers its UTC day, a date-time until its second", () => {
+    const sameDay = dateBounds("2026-03-05", "2026-03-05");
+    expect(sameDay).toEqual({ sinceSec: day("2026-03-05T00:00:00Z"), untilExclusiveSec: day("2026-03-06T00:00:00Z") });
+    expect(dateBounds("2026-03-05T10:00:00Z", "2026-03-05T10:00:00.900Z")).toEqual({
+      sinceSec: day("2026-03-05T10:00:00Z"),
+      untilExclusiveSec: day("2026-03-05T10:00:01Z"),
+    });
+    // The same instants written with another offset or precision resolve to the same bounds.
+    expect(dateBounds("2026-03-05T11:00:00+01:00", "2026-03-05T23:59:59Z")).toEqual({
+      sinceSec: day("2026-03-05T10:00:00Z"),
+      untilExclusiveSec: day("2026-03-06T00:00:00Z"),
+    });
+    expect(dateBounds()).toEqual({});
+    expect(dateBounds("2026-03-05")).toEqual({ sinceSec: day("2026-03-05T00:00:00Z") });
+  });
+
+  it("treats a day written with an offset as the instant it names, not as a local day", () => {
+    // 2026-03-05T00:30+02:00 is 2026-03-04T22:30Z, a different UTC day than the written one.
+    expect(dateBounds("2026-03-05T00:30:00+02:00")).toEqual({ sinceSec: day("2026-03-04T22:30:00Z") });
+    expect(dateBounds(undefined, "2026-03-05T00:30:00+02:00")).toEqual({ untilExclusiveSec: day("2026-03-04T22:30:01Z") });
+  });
+
+  it("rejects an empty range but allows a single second", () => {
+    expect(codeOfSync(() => dateBounds("2026-03-06", "2026-03-05"))).toBe("provider_error");
+    expect(codeOfSync(() => dateBounds("2026-03-05T10:00:01Z", "2026-03-05T10:00:00Z"))).toBe("provider_error");
+    expect(() => dateBounds("2026-03-05T10:00:00Z", "2026-03-05T10:00:00Z")).not.toThrow();
+    expect(() => dateBounds("2026-03-05T10:00:00Z", "2026-03-05")).not.toThrow();
+  });
+});
+
 describe("search cursor", () => {
   const query: SearchQuery = { query: "invoice", from: "billing@example.com", unread: true, limit: 20 };
   const gmail: CursorScope = { provider: "gmail", accountId: "acc_1", query };
@@ -388,6 +536,38 @@ describe("search cursor", () => {
     for (const q of changed) {
       expect(codeOfSync(() => decodeCursor(cursor, { ...gmail, query: q }))).toBe("not_found");
     }
+  });
+
+  it("binds dates by their meaning: equivalent ranges share a cursor, different ones do not", () => {
+    const base: SearchQuery = { query: "invoice", limit: 20 };
+    const scopeOf = (over: Partial<SearchQuery>): CursorScope => ({ ...gmail, query: { ...base, ...over } });
+    const cursor = encodeCursor(scopeOf({ since: "2026-03-05", until: "2026-03-05" }), pageToken);
+
+    const same: Partial<SearchQuery>[] = [
+      { since: "2026-03-05T00:00:00Z", until: "2026-03-05T23:59:59Z" },
+      { since: "2026-03-05T00:00:00.900Z", until: "2026-03-05T23:59:59.100Z" },
+      { since: "2026-03-05T01:00:00+01:00", until: "2026-03-06T00:59:59+01:00" },
+      { since: "2026-03-04T19:00:00-05:00", until: "2026-03-05T18:59:59-05:00" },
+    ];
+    for (const over of same) expect(decodeCursor(cursor, scopeOf(over)), JSON.stringify(over)).toEqual(pageToken);
+
+    const different: Partial<SearchQuery>[] = [
+      { since: "2026-03-05" },
+      { until: "2026-03-05" },
+      { since: "2026-03-05", until: "2026-03-06" },
+      { since: "2026-03-05T00:00:01Z", until: "2026-03-05" },
+      { since: "2026-03-05", until: "2026-03-05T23:59:58Z" },
+      { since: "2026-03-05T00:00:00+01:00", until: "2026-03-05" },
+    ];
+    for (const over of different) {
+      expect(codeOfSync(() => decodeCursor(cursor, scopeOf(over))), JSON.stringify(over)).toBe("not_found");
+    }
+  });
+
+  it("binds the page size the adapter uses, not the raw limit", () => {
+    const cursor = encodeCursor({ ...gmail, query: { ...query, limit: 500 } }, pageToken);
+    expect(decodeCursor(cursor, { ...gmail, query: { ...query, limit: 100 } })).toEqual(pageToken);
+    expect(codeOfSync(() => decodeCursor(cursor, { ...gmail, query: { ...query, limit: 99 } }))).toBe("not_found");
   });
 
   it("rejects a cursor used for another provider or account", () => {

@@ -23,7 +23,7 @@
  * requested, and no URL from a client or from Graph is ever fetched.
  */
 import { AdapterError } from "./errors.js";
-import { decodeCursor, encodeCursor, resolveLimit, type Continuation, type CursorScope } from "./read.js";
+import { dateBounds, decodeCursor, encodeCursor, resolveLimit, type Continuation, type CursorScope } from "./read.js";
 import type { Account, SearchQuery } from "./types.js";
 
 export const GRAPH_ORIGIN = "https://graph.microsoft.com";
@@ -124,28 +124,8 @@ export interface SearchRequest {
   scope: CursorScope;
 }
 
-const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
-const DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
-const DAY_MS = 86_400_000;
-
 function invalidInput(): AdapterError {
   return new AdapterError("provider_error");
-}
-
-/** Strict ISO 8601 date or date-time with offset. Returns whole-second ms; `dateOnly` tells the caller which form it was. */
-function parseInstant(value: string): { ms: number; dateOnly: boolean } {
-  const dateOnly = DATE_ONLY.exec(value) !== null;
-  const parts = DATE_ONLY.exec(value) ?? DATE_TIME.exec(value);
-  if (parts === null) throw invalidInput();
-  const ms = Date.parse(dateOnly ? `${value}T00:00:00Z` : value);
-  if (!Number.isFinite(ms)) throw invalidInput();
-  // Date.parse rolls impossible days over (2026-02-30 becomes 2026-03-02); the written calendar day must be real.
-  const [, y, m, d] = parts;
-  const calendar = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
-  if (!Number.isFinite(calendar.getTime()) || calendar.toISOString().slice(0, 10) !== `${y}-${m}-${d}`) {
-    throw invalidInput();
-  }
-  return { ms: Math.floor(ms / 1000) * 1000, dateOnly };
 }
 
 function isoSeconds(ms: number): string {
@@ -156,17 +136,12 @@ function isoSeconds(ms: number): string {
   }
 }
 
-/**
- * `since` is inclusive. `until` is inclusive too: a date-only value covers that whole UTC day, a
- * date-time value covers up to and including that second. Date-only values are UTC days.
- */
-function dateBounds(q: SearchQuery): DateBounds {
+/** The shared bounds (see `dateBounds` in read.ts), in the milliseconds this module compares and formats. */
+function msBounds(q: SearchQuery): DateBounds {
+  const { sinceSec, untilExclusiveSec } = dateBounds(q.since, q.until);
   const bounds: DateBounds = {};
-  if (q.since !== undefined && q.since.trim() !== "") bounds.sinceMs = parseInstant(q.since.trim()).ms;
-  if (q.until !== undefined && q.until.trim() !== "") {
-    const until = parseInstant(q.until.trim());
-    bounds.untilExclusiveMs = until.ms + (until.dateOnly ? DAY_MS : 1000);
-  }
+  if (sinceSec !== undefined) bounds.sinceMs = sinceSec * 1000;
+  if (untilExclusiveSec !== undefined) bounds.untilExclusiveMs = untilExclusiveSec * 1000;
   return bounds;
 }
 
@@ -211,7 +186,7 @@ export function buildSearchRequest(account: Account, q: SearchQuery): SearchRequ
   params.set("$top", String(resolveLimit(q.limit)));
   params.set("$select", MESSAGE_SUMMARY_SELECT);
 
-  const bounds = dateBounds(q);
+  const bounds = msBounds(q);
   const text = phraseText(q.query, MAX_QUERY_CHARS);
   const from = phraseText(q.from, MAX_TEXT_FILTER_CHARS);
   const to = phraseText(q.to, MAX_TEXT_FILTER_CHARS);

@@ -573,6 +573,53 @@ describe("search_messages: account_id all", () => {
   });
 });
 
+describe("abort signal", () => {
+  it("hands each search its own signal, separate from the query, and aborts only the account that timed out", async () => {
+    const signals = new Map<string, AbortSignal | undefined>();
+    const queries: SearchQuery[] = [];
+    const gmail = vi.fn<SearchFn>(async (a, _creds, q, signal) => {
+      signals.set(a.accountId, signal);
+      queries.push(q);
+      return a.accountId === "g1" ? new Promise<SearchResult>(() => undefined) : ok([summary("g2", "ok", "2026-12-03T10:00:00Z")]);
+    });
+    const { call } = await harness({ accounts: [account("g1"), account("g2")], gmail, deadlineMs: 40 });
+    const res = await call("search_messages", { account_id: "all" });
+    expect(res.data.partial).toBe(true);
+    expect(signals.get("g1")).toBeInstanceOf(AbortSignal);
+    expect(signals.get("g1")?.aborted).toBe(true);
+    expect(signals.get("g2")?.aborted).toBe(false);
+    expect(signals.get("g1")).not.toBe(signals.get("g2"));
+    for (const q of queries) expect(JSON.stringify(q)).not.toContain("signal");
+  });
+
+  it("hands get_message a signal that is aborted at the deadline", async () => {
+    let seen: AbortSignal | undefined;
+    const { call } = await harness({
+      accounts: [account("a1")],
+      getGmail: (_a, _c, _id, signal) => {
+        seen = signal;
+        return new Promise<Message>(() => undefined);
+      },
+      deadlineMs: 40,
+    });
+    const res = await call("get_message", { message_id: "a1:m" });
+    expect(res.data.error).toBe("provider_error");
+    expect(seen?.aborted).toBe(true);
+  });
+
+  it("leaves the signal alone when the read finishes in time", async () => {
+    let seen: AbortSignal | undefined;
+    const gmail = vi.fn<SearchFn>(async (_a, _c, _q, signal) => {
+      seen = signal;
+      return ok([]);
+    });
+    const { call } = await harness({ accounts: [account("a1")], gmail, deadlineMs: 500 });
+    await call("search_messages", { account_id: "a1" });
+    await settle();
+    expect(seen?.aborted).toBe(false);
+  });
+});
+
 function deferred<T>() {
   let resolve: (value: T) => void = () => undefined;
   const promise = new Promise<T>((r) => {

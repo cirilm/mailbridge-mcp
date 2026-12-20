@@ -37,6 +37,91 @@ export function assertBodyWithinLimit(body: string): void {
 }
 
 // ---------------------------------------------------------------------------
+// Date bounds
+// ---------------------------------------------------------------------------
+
+/**
+ * `since` and `until` mean the same thing for every caller and every provider:
+ *
+ * - Whole-second UTC precision. Fractions of a second are dropped, offsets are converted to UTC.
+ * - `since` is inclusive: a message at that second matches.
+ * - `until` is inclusive too. A date-only value covers that whole UTC day; a date-time value covers
+ *   up to and including that second. Date-only values are UTC days, never local days.
+ * - Only ISO 8601 `YYYY-MM-DD` or `YYYY-MM-DDTHH:mm[:ss[.fff]]` with a mandatory `Z` or `±HH:MM` offset,
+ *   real calendar dates, years 1970 to 9998. Anything else, surrounding whitespace and an empty range
+ *   (`since` after `until`) are invalid.
+ */
+export interface DateBounds {
+  /** Inclusive lower bound in whole seconds since the epoch. */
+  sinceSec?: number;
+  /** Exclusive upper bound in whole seconds since the epoch. */
+  untilExclusiveSec?: number;
+}
+
+export interface ParsedReadDate {
+  /** Whole seconds since the epoch, floored. */
+  seconds: number;
+  dateOnly: boolean;
+}
+
+const DAY_SECONDS = 86_400;
+const MIN_DATE_YEAR = 1970;
+const MAX_DATE_YEAR = 9998;
+const READ_DATE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2}))?$/;
+
+/** Parses one `since` or `until` value, or returns undefined when it is not a valid date. Never throws. */
+export function parseReadDate(value: unknown): ParsedReadDate | undefined {
+  const m = typeof value === "string" ? READ_DATE.exec(value) : null;
+  if (m === null) return undefined;
+  const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (year < MIN_DATE_YEAR || year > MAX_DATE_YEAR) return undefined;
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  // Date arithmetic rolls 30 February over to March, so the written calendar day must be real.
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return undefined;
+
+  const dateOnly = m[4] === undefined;
+  const [hour, minute, second] = [Number(m[4] ?? 0), Number(m[5] ?? 0), Number(m[6] ?? 0)];
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+  let offsetMinutes = 0;
+  const offset = m[7];
+  if (offset !== undefined && offset !== "Z") {
+    const [offsetHour, offsetMinute] = [Number(offset.slice(1, 3)), Number(offset.slice(4, 6))];
+    if (offsetHour > 23 || offsetMinute > 59) return undefined;
+    offsetMinutes = (offset.startsWith("-") ? -1 : 1) * (offsetHour * 60 + offsetMinute);
+  }
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second) - offsetMinutes * 60_000;
+  if (!Number.isFinite(ms) || ms < 0) return undefined;
+  return { seconds: ms / 1000, dateOnly };
+}
+
+function untilExclusive(parsed: ParsedReadDate): number {
+  return parsed.seconds + (parsed.dateOnly ? DAY_SECONDS : 1);
+}
+
+/**
+ * Bounds for a `since`/`until` pair. Absent values are open. Throws `provider_error` for an invalid
+ * value or an empty range; callers that need to tell the two apart check each value with
+ * `parseReadDate` first.
+ */
+export function dateBounds(since?: string, until?: string): DateBounds {
+  const bounds: DateBounds = {};
+  if (since !== undefined) {
+    const parsed = parseReadDate(since);
+    if (parsed === undefined) throw new AdapterError("provider_error");
+    bounds.sinceSec = parsed.seconds;
+  }
+  if (until !== undefined) {
+    const parsed = parseReadDate(until);
+    if (parsed === undefined) throw new AdapterError("provider_error");
+    bounds.untilExclusiveSec = untilExclusive(parsed);
+  }
+  if (bounds.sinceSec !== undefined && bounds.untilExclusiveSec !== undefined && bounds.sinceSec >= bounds.untilExclusiveSec) {
+    throw new AdapterError("provider_error");
+  }
+  return bounds;
+}
+
+// ---------------------------------------------------------------------------
 // Bounded GET JSON
 // ---------------------------------------------------------------------------
 
@@ -47,6 +132,11 @@ export interface GetJsonOptions {
   fetchImpl?: FetchFn;
   deadlineMs?: number;
   maxBytes?: number;
+  /**
+   * Caller cancellation, separate from the request deadline. Aborting it stops the request, cancels
+   * the body and fails with `provider_error`. A signal that is already aborted makes no request.
+   */
+  signal?: AbortSignal;
 }
 
 /** Fixed origins and path prefixes adapters may call. Anything else is refused before a request is made. */
@@ -87,27 +177,32 @@ async function discard(res: Response): Promise<void> {
  *
  * - Only the allowed Gmail and Graph origins and path prefixes are reachable, over https.
  * - Redirects are never followed and count as an error.
- * - The whole request, including the body, has a deadline.
+ * - The whole request, including the body, has a deadline, and can also be cancelled by `options.signal`.
  * - The body is read as a stream and abandoned once it passes `maxBytes`.
  * - Every failure is an AdapterError. Error bodies are never read, nothing is logged.
  */
 export async function getJson(url: string, accessToken: string, options: GetJsonOptions = {}): Promise<unknown> {
-  const { fetchImpl = fetch, deadlineMs = REQUEST_DEADLINE_MS, maxBytes = MAX_PROVIDER_JSON_BYTES } = options;
+  const { fetchImpl = fetch, deadlineMs = REQUEST_DEADLINE_MS, maxBytes = MAX_PROVIDER_JSON_BYTES, signal } = options;
   try {
+    if (signal?.aborted) throw new AdapterError("provider_error");
     const target = checkedUrl(url);
     if (accessToken === "") throw new AdapterError("auth_expired");
 
     const controller = new AbortController();
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const deadline = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        void reader?.cancel().catch(() => undefined);
-        reject(new AdapterError("provider_error"));
-      }, deadlineMs);
+    // One stop path for the deadline and for caller cancellation.
+    let stop: (error: AdapterError) => void = () => undefined;
+    const stopped = new Promise<never>((_resolve, reject) => {
+      stop = reject;
     });
+    const halt = (): void => {
+      controller.abort();
+      void reader?.cancel().catch(() => undefined);
+      stop(new AdapterError("provider_error"));
+    };
+    const timer = setTimeout(halt, deadlineMs);
+    signal?.addEventListener("abort", halt, { once: true });
 
     const request = (async (): Promise<unknown> => {
       const res = await fetchImpl(target.href, {
@@ -149,9 +244,10 @@ export async function getJson(url: string, accessToken: string, options: GetJson
     })();
 
     try {
-      return await Promise.race([request, deadline]);
+      return await Promise.race([request, stopped]);
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", halt);
     }
   } catch (err) {
     throw toAdapterError(err);
@@ -190,9 +286,24 @@ const KINDS_BY_PROVIDER: Readonly<Record<CursorProvider, readonly Continuation["
   m365: ["skiptoken", "skip"],
 };
 
+/**
+ * Hash of what makes two searches the same search. `since` and `until` count by their meaning (the
+ * bounds they resolve to), so `until: "2026-03-05"` and `until: "2026-03-05T23:59:59Z"` or the same
+ * instant in another offset share a cursor, while any different range does not. `limit` counts as
+ * the page size the adapter actually uses.
+ */
 function searchHash(query: SearchQuery): string {
   const fields = (Object.entries(query) as [string, unknown][])
     .filter(([key, value]) => key !== "cursor" && value !== undefined)
+    .map(([key, value]): [string, unknown] => {
+      if (key === "since") return [key, parseReadDate(value)?.seconds ?? value];
+      if (key === "until") {
+        const parsed = parseReadDate(value);
+        return [key, parsed === undefined ? value : untilExclusive(parsed)];
+      }
+      if (key === "limit") return [key, resolveLimit(typeof value === "number" ? value : undefined)];
+      return [key, value];
+    })
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return createHash("sha256").update(JSON.stringify(fields)).digest("base64url");
 }

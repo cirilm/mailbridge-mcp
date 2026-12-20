@@ -1,7 +1,7 @@
 import { AdapterError, toAdapterError } from "./errors.js";
 import { buildMessageUrl, buildSearchRequest, nextCursorFor, type PageFilter } from "./m365-query.js";
 import { isRead, toFullMessage, toSummary } from "./m365-normalize.js";
-import { getJson, resolveLimit, type FetchFn } from "./read.js";
+import { getJson, resolveLimit, type FetchFn, type GetJsonOptions } from "./read.js";
 import {
   NotImplementedError,
   type Account,
@@ -36,10 +36,17 @@ export class M365Adapter implements MailAdapter {
     this.fetchImpl = options.fetchImpl;
   }
 
-  async search(account: Account, creds: AdapterCredentials, q: SearchQuery): Promise<SearchResult> {
+  private getOptions(signal?: AbortSignal): GetJsonOptions {
+    const options: GetJsonOptions = {};
+    if (this.fetchImpl !== undefined) options.fetchImpl = this.fetchImpl;
+    if (signal !== undefined) options.signal = signal;
+    return options;
+  }
+
+  async search(account: Account, creds: AdapterCredentials, q: SearchQuery, signal?: AbortSignal): Promise<SearchResult> {
     try {
       const request = buildSearchRequest(account, q);
-      const json = await getJson(request.url, creds.accessToken ?? "", { fetchImpl: this.fetchImpl });
+      const json = await getJson(request.url, creds.accessToken ?? "", this.getOptions(signal));
       if (typeof json !== "object" || json === null || Array.isArray(json)) throw new AdapterError("provider_error");
       const page = json as Record<string, unknown>;
       const items = page.value;
@@ -56,10 +63,10 @@ export class M365Adapter implements MailAdapter {
     }
   }
 
-  async getMessage(account: Account, creds: AdapterCredentials, providerId: string): Promise<Message> {
+  async getMessage(account: Account, creds: AdapterCredentials, providerId: string, signal?: AbortSignal): Promise<Message> {
     try {
       const url = buildMessageUrl(account, providerId);
-      const json = await getJson(url, creds.accessToken ?? "", { fetchImpl: this.fetchImpl });
+      const json = await getJson(url, creds.accessToken ?? "", this.getOptions(signal));
       return toFullMessage(account.accountId, json, providerId);
     } catch (err) {
       throw toAdapterError(err);
