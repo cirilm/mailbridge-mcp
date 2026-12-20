@@ -29,7 +29,7 @@ Arguments: `account_id` (an account, `all`, or omitted for the default account),
 
 - `limit` applies to each account, so a call returns up to `limit` messages per account.
 - Messages are merged newest first by instant, ties broken by `message_id`.
-- Fan-out is bounded: at most 10 accounts are searched per call (the default account first, then by `account_id`), at most 4 at a time, and each account has a 30 second deadline. Accounts beyond 10 appear as `skipped`; search them one at a time.
+- Fan-out is bounded: at most 10 accounts are searched per call (the default account first, then by `account_id`), at most 4 at a time, and each account has a 30 second deadline, after which no provider request is started for it. Accounts beyond 10 appear as `skipped`; search them one at a time.
 - The response is `{ messages, accounts, partial }`. `accounts` is sorted by `account_id`, one entry per account: `{ account_id, status: "ok", count, next_cursor? }`, `{ account_id, status: "error", error, message }` or `{ account_id, status: "skipped" }`. `partial` is true when any account failed or was skipped.
 - There is **no top-level `next_cursor`**. To continue an account, call again with that `account_id`, its `next_cursor`, and the same filters and `limit`.
 - A `cursor` together with `account_id: "all"` is rejected with `invalid_request`.
@@ -43,6 +43,7 @@ Arguments: `message_id`, `body_format` (`text` default, `html` or `both`), `max_
 
 - Only the requested body is returned: `body_text` for `text`, `body_html` for `html`, both for `both`. `body_html` is omitted when the message has no HTML part; there is no fallback to the text body.
 - Each returned body is cut to `max_body_chars` UTF-16 characters, never in the middle of a surrogate pair. `body_text_truncated` and `body_html_truncated` are present for each returned body, and `truncated` is true when any returned body was cut. A body exactly at the limit is not truncated.
+- The adapter must return exactly the requested `message_id`. A different message, even of the same account, is a `provider_error` and none of its content is returned.
 - This per-request truncation is separate from the hard limits below.
 
 ### Limits

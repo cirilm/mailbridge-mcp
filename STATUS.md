@@ -56,7 +56,7 @@ tests for expired credentials and partial failures across accounts.
 [CI passed for dcfc288](https://github.com/cirilm/mailbridge-mcp/actions/runs/50602745489),
 before the read contract and this increment. CI has not been run for this increment.
 
-Locally, on this branch, `npm run typecheck`, the full `npm test` suite (100 tests
+Locally, on this branch, `npm run typecheck`, the full `npm test` suite (104 tests
 across four files) and `npm run build` pass. The [tool tests](test/tools.test.ts)
 drive the real MCP server through an in-memory client with mocked adapters and
 synthetic data. They cover mapping, truncation, cursors, fan-out, partial and total

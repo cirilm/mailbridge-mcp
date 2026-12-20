@@ -96,6 +96,7 @@ interface HarnessOptions {
   m365?: SearchFn;
   getGmail?: GetMessageFn;
   credentialsFor?: ToolContext["credentialsFor"];
+  getAccount?: ToolContext["getAccount"];
   audit?: ToolContext["audit"];
   deadlineMs?: number;
 }
@@ -112,7 +113,7 @@ async function harness(options: HarnessOptions) {
   const ctx: ToolContext = {
     userId: USER,
     listAccounts: async () => [...options.accounts],
-    getAccount: async (id) => options.accounts.find((a) => a.accountId === id) ?? null,
+    getAccount: options.getAccount ?? (async (id) => options.accounts.find((a) => a.accountId === id) ?? null),
     credentialsFor: options.credentialsFor ?? (async (): Promise<AdapterCredentials> => ({ accessToken: TOKEN })),
     audit:
       options.audit ??
@@ -572,6 +573,87 @@ describe("search_messages: account_id all", () => {
   });
 });
 
+function deferred<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+describe("account identity and late credentials", () => {
+  it("rejects a context row whose account id is not the requested one (get_message and search)", async () => {
+    const getGmail = vi.fn<GetMessageFn>(async () => fullMessage("a1", "m", { bodyText: SECRET }));
+    const gmail = vi.fn<SearchFn>(async () => ok([]));
+    const { call, auditRows } = await harness({
+      accounts: [account("a1"), account("a2")],
+      gmail,
+      getGmail,
+      getAccount: async () => account("a2"), // same user, but not what was asked for
+    });
+    const got = await call("get_message", { message_id: "a1:m" });
+    expect(got.isError).toBe(true);
+    expect(got.data.error).toBe("not_found");
+    expect(got.text).not.toContain(SECRET);
+    const found = await call("search_messages", { account_id: "a1" });
+    expect(found.isError).toBe(true);
+    expect(found.data.error).toBe("not_found");
+    expect(getGmail).not.toHaveBeenCalled();
+    expect(gmail).not.toHaveBeenCalled();
+    expect(auditRows).toEqual([
+      { tool: "get_message", result: "error:not_found" },
+      { tool: "search_messages", result: "error:not_found" },
+    ]);
+  });
+
+  it("does not start a provider request when credentials resolve after the deadline", async () => {
+    for (const tool of ["get_message", "search_one", "search_all"] as const) {
+      const creds = deferred<AdapterCredentials>();
+      const gmail = vi.fn<SearchFn>(async () => ok([]));
+      const getGmail = vi.fn<GetMessageFn>(async () => fullMessage("a1", "m", { bodyText: SECRET }));
+      const { call, auditRows } = await harness({
+        accounts: [account("a1", "gmail", { isDefault: true })],
+        gmail,
+        getGmail,
+        credentialsFor: () => creds.promise,
+        deadlineMs: 20,
+      });
+      const res =
+        tool === "get_message"
+          ? await call("get_message", { message_id: "a1:m" })
+          : await call("search_messages", tool === "search_all" ? { account_id: "all" } : {});
+      expect(res.isError).toBe(true);
+      expect(res.data.error).toBe("provider_error");
+      expect(res.text).not.toContain(SECRET);
+
+      creds.resolve({ accessToken: TOKEN }); // too late
+      await settle();
+      expect(gmail).not.toHaveBeenCalled();
+      expect(getGmail).not.toHaveBeenCalled();
+      expect(auditRows).toHaveLength(1);
+      expect(auditRows[0]?.result).toBe("error:provider_error");
+      await cleanups.pop()?.();
+    }
+  });
+
+  it("still calls the provider when credentials resolve in time", async () => {
+    const creds = deferred<AdapterCredentials>();
+    const gmail = vi.fn<SearchFn>(async () => ok([]));
+    const { call } = await harness({
+      accounts: [account("a1", "gmail", { isDefault: true })],
+      gmail,
+      credentialsFor: () => creds.promise,
+      deadlineMs: 500,
+    });
+    const pending = call("search_messages", {});
+    creds.resolve({ accessToken: TOKEN });
+    expect((await pending).isError).toBe(false);
+    expect(gmail).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("get_message", () => {
   const ID = "a1:provider:with:colons";
   const accounts = [account("a1")];
@@ -739,6 +821,22 @@ describe("get_message", () => {
       expect(res.text).not.toContain(SECRET);
       expect(res.text).not.toContain(TOKEN);
       expect(auditRows).toEqual([{ accountId: "a1", tool: "get_message", result: `error:${code}` }]);
+      await cleanups.pop()?.();
+    }
+  });
+
+  it("refuses a different message of the same account and returns none of its content", async () => {
+    for (const returned of ["other", "m2", "M", "m:extra"]) {
+      const { call, auditRows } = await harness({
+        accounts,
+        getGmail: async () => fullMessage("a1", returned, { bodyText: SECRET, bodyHtml: SECRET, subject: SECRET }),
+      });
+      const res = await call("get_message", { message_id: "a1:m", body_format: "both" });
+      expect(res.isError).toBe(true);
+      expect(res.data.error).toBe("provider_error");
+      expect(res.data.message).toBe(new AdapterError("provider_error").message);
+      expect(res.text).not.toContain(SECRET);
+      expect(auditRows).toEqual([{ accountId: "a1", tool: "get_message", result: "error:provider_error" }]);
       await cleanups.pop()?.();
     }
   });

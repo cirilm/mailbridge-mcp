@@ -120,7 +120,8 @@ async function ownedAccounts(ctx: ToolContext): Promise<Account[]> {
 
 async function ownedAccount(ctx: ToolContext, accountId: string): Promise<Account | null> {
   const account = await ctx.getAccount(accountId);
-  return account !== null && account.userId === ctx.userId ? account : null;
+  // The row must be the one asked for, as well as the current user's.
+  return account !== null && account.userId === ctx.userId && account.accountId === accountId ? account : null;
 }
 
 function belongsTo(account: Account, messageId: unknown): messageId is string {
@@ -135,11 +136,19 @@ function belongsTo(account: Account, messageId: unknown): messageId is string {
 // Bounded execution
 // ---------------------------------------------------------------------------
 
-/** Rejects with `provider_error` when `work` is not done in time. The late outcome is ignored. */
-function withDeadline<T>(work: () => Promise<T>, ms: number): Promise<T> {
+/**
+ * Rejects with `provider_error` when `work` is not done in time. The late outcome is ignored.
+ * `work` receives `expired()`, which it must check before starting any provider request, so a slow
+ * step such as credential resolution cannot trigger a request after the caller has been answered.
+ */
+function withDeadline<T>(work: (expired: () => boolean) => Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new AdapterError("provider_error")), ms);
-    work().then(
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      reject(new AdapterError("provider_error"));
+    }, ms);
+    work(() => late).then(
       (value) => {
         clearTimeout(timer);
         resolve(value);
@@ -323,7 +332,11 @@ async function searchOne(
 ): Promise<SearchOutcome> {
   try {
     const result = await withDeadline(
-      async () => deps.adapterFor(account.provider).search(account, await ctx.credentialsFor(account), { ...query }),
+      async (expired) => {
+        const creds = await ctx.credentialsFor(account);
+        if (expired()) throw new AdapterError("provider_error");
+        return deps.adapterFor(account.provider).search(account, creds, { ...query });
+      },
       deps.deadlineMs ?? ACCOUNT_DEADLINE_MS,
     );
     return { ok: true, account, ...checkedSearchResult(account, result, query.limit) };
@@ -428,8 +441,9 @@ interface GetMessageArgs {
   max_body_chars: number;
 }
 
-function messageOut(account: Account, msg: Message, args: GetMessageArgs): Record<string, unknown> {
-  if (!belongsTo(account, msg.messageId)) throw new AdapterError("provider_error");
+function messageOut(account: Account, msg: Message, args: GetMessageArgs, requestedId: string): Record<string, unknown> {
+  // Exactly the message that was asked for; another message of the same account is not acceptable.
+  if (msg.messageId !== requestedId) throw new AdapterError("provider_error");
   const base = summaryOut(account, msg);
 
   // Hard cap first: an oversize representation is rejected, never silently shortened.
@@ -471,9 +485,11 @@ async function getMessage(ctx: ToolContext, deps: ToolDeps, args: GetMessageArgs
   let data: Record<string, unknown> | undefined;
   let error: AdapterError | undefined;
   try {
-    data = await withDeadline(async () => {
-      const msg = await deps.adapterFor(account.provider).getMessage(account, await ctx.credentialsFor(account), parts.providerId);
-      return messageOut(account, msg, args);
+    data = await withDeadline(async (expired) => {
+      const creds = await ctx.credentialsFor(account);
+      if (expired()) throw new AdapterError("provider_error");
+      const msg = await deps.adapterFor(account.provider).getMessage(account, creds, parts.providerId);
+      return messageOut(account, msg, args, args.message_id);
     }, deps.deadlineMs ?? ACCOUNT_DEADLINE_MS);
   } catch (err) {
     error = toAdapterError(err);
@@ -496,6 +512,8 @@ export function registerReadTools(server: McpServer, ctx: ToolContext, deps: Too
       title: "Search messages",
       description:
         "Search one mailbox (account_id, default account when omitted) or every mailbox with account_id='all'. " +
+        "'all' searches at most 10 accounts per call (the default account first, then by account_id); further " +
+        "accounts are returned with status 'skipped' and must be searched individually. " +
         "With one account, next_cursor continues the same search: pass it back with the same filters and limit. " +
         "With 'all', limit applies to each account, results are merged newest first, and each account lists its own " +
         "next_cursor; continue by calling again with that account_id, the cursor, and the same filters and limit. " +
