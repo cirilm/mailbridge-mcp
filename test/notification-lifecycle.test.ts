@@ -244,28 +244,30 @@ describe.skipIf(!bin)("push registration lifecycle, cleanup, alerts and loop", (
       expect((await db().query("SELECT FROM notification_cleanup")).rowCount).toBe(0);
     });
 
-    it("acts on lifecycle signals before acknowledging the page and keeps them on failure", async () => {
+    it("renews with one PATCH on reauthorization, never POSTs reauthorize, and keeps only the failed signal", async () => {
       const h = await mailbox();
       await h.engine.runOnce();
       const bound = h.binding();
       await h.store.wakeGraph(bound, "r1", "reauthorizationRequired");
       await h.store.wakeGraph(bound, "r2", "missed");
       h.net.seen.length = 0;
-      h.net.on(sub("sub-1/reauthorize"), () => ({ status: 500 }));
-      expect(await h.engine.runOnce()).toMatchObject({ claimed: 1, failed: 1 });
-      expect(h.net.count(isDelta)).toBe(0);
+      h.net.on(sub("sub-1", "PATCH"), () => ({ status: 500 }));
+      // The failing lifecycle call does not stop polling: the page is fetched and committed.
+      expect(await h.engine.runOnce()).toMatchObject({ claimed: 1, synced: 1, failed: 0 });
+      expect(h.net.count(isDelta)).toBe(1);
       let row = await jobRow(db(), "m1");
-      expect([...row.claimed_lifecycle].sort()).toEqual(["missed", "reauthorizationRequired"]);
-      expect(row.failures).toBe(1);
+      expect(row.claimed_lifecycle).toEqual(["reauthorizationRequired"]);
+      expect(row.failures).toBe(0);
+      expect(h.events).toContainEqual({ type: "lifecycle", outcome: "error", provider: "m365", code: "provider_error" });
 
       const actual = iso(Date.now() + 65 * 3600_000);
-      h.net.on(r => r.method === "POST" && r.url.href === GRAPH + "subscriptions/sub-1/reauthorize", () => ({ status: 200 }));
       h.net.on(sub("sub-1", "PATCH"), () => ({ status: 200, body: { id: "sub-1", expirationDateTime: actual } }));
       h.net.seen.length = 0;
       await db().query("UPDATE notification_jobs SET due=now()");
       expect(await h.engine.runOnce()).toMatchObject({ synced: 1, failed: 0 });
       const order = h.net.seen.map(r => r.method + " " + r.url.pathname);
-      expect(order.slice(0, 3)).toEqual(["POST /v1.0/subscriptions/sub-1/reauthorize", "PATCH /v1.0/subscriptions/sub-1", "GET /v1.0/me/mailFolders/inbox/messages/delta"]);
+      expect(order.slice(0, 2)).toEqual(["PATCH /v1.0/subscriptions/sub-1", "GET /v1.0/me/mailFolders/inbox/messages/delta"]);
+      expect(h.net.seen.some(r => r.url.pathname.endsWith("/reauthorize"))).toBe(false);
       row = await jobRow(db(), "m1");
       expect(row).toMatchObject({ lifecycle: [], claimed_lifecycle: [], failures: 0 });
       expect((await pushRow(db(), "m1")).expires_at.toISOString()).toBe(actual);

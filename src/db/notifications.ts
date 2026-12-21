@@ -102,15 +102,26 @@ export class NotificationStore {
     }
   }
 
-  async claim(): Promise<SyncJob[]> {
+  /** The configured upper bound of one claim. A caller may ask for fewer, never for more. */
+  get capacity() { return this.options.batch; }
+
+  private take(limit: number | undefined) {
+    const n = limit === undefined ? this.options.batch : limit;
+    requireAccess(Number.isInteger(n) && n >= 1 && n <= this.options.batch);
+    return n;
+  }
+
+  /** `limit` (1 to the configured batch, default the batch) lets a worker claim only the slots it has free. */
+  async claim(limit?: number): Promise<SyncJob[]> {
     requireAccess(this.options.enabled);
+    const take = this.take(limit);
     const due = "due<=now() AND (lease_until IS NULL OR lease_until<=now())";
     const rows = await this.pool.query(`SELECT j.user_id,j.account_id FROM notification_jobs j ${joins}
       WHERE ${enabled} AND (a.provider IN ('gmail','m365') AND a.auth_type='oauth2' OR
         ($1 AND a.provider='imap' AND a.auth_type='app_password' AND EXISTS
           (SELECT FROM imap_provisions p WHERE p.user_id=a.user_id AND p.account_id=a.account_id AND p.address=a.address
             AND p.verified_at IS NOT NULL AND (p.username_override OR lower(p.username)=a.address))))
-      AND ${due} ORDER BY j.due LIMIT $2`, [!!this.options.imap,this.options.batch]);
+      AND ${due} ORDER BY j.due LIMIT $2`, [!!this.options.imap,take]);
     const jobs: SyncJob[] = [];
     for (const row of rows.rows) {
       const o = { userId:row.user_id, accountId:row.account_id };
@@ -147,7 +158,12 @@ export class NotificationStore {
   }
 
   // Commit IDs, dedup and cursor atomically. A failed fetch never advances the cursor.
-  complete(job: SyncJob, page: Page | null) {
+  // `retain` names claimed lifecycle signals that could not be handled. They stay pending for the next claim, together
+  // with signals that arrived meanwhile. Without it a successful page acknowledges the whole claimed set. It is ignored
+  // when `page` is null, because a failure keeps the entire claimed set anyway.
+  async complete(job: SyncJob, page: Page | null, retain?: readonly Lifecycle[]) {
+    const keep = [...new Set(retain ?? [])];
+    requireAccess(Array.isArray(job.lifecycle) && keep.every(e => lifecycleEvents.includes(e) && job.lifecycle.includes(e)));
     return transaction(this.pool, async c => {
       const { telegram } = await this.locked(c,job);
       let count = 0;
@@ -161,10 +177,11 @@ export class NotificationStore {
       }
       const updated = await c.query(`UPDATE notification_jobs SET cursor_value=coalesce($3,cursor_value),lease=NULL,lease_until=NULL,
         alert_pending=alert_pending OR $6,
-        claimed_lifecycle=CASE WHEN $3 IS NULL THEN claimed_lifecycle ELSE '{}' END,
+        claimed_lifecycle=CASE WHEN $3 IS NULL THEN claimed_lifecycle
+          ELSE ARRAY(SELECT DISTINCT e FROM unnest(claimed_lifecycle) e WHERE e=ANY($7::text[]) ORDER BY e) END,
         failures=CASE WHEN $3 IS NULL THEN least(7,failures+1) ELSE 0 END,
         due=CASE WHEN $3 IS NULL THEN ${retry} WHEN dirty OR $4 THEN now() ELSE now()+$5*interval '1 second' END
-        WHERE user_id=$1 AND account_id=$2 RETURNING alert_pending`, [...keys(job),page?.cursor,!!page?.more,this.options.pollSeconds,!!count && !!telegram]);
+        WHERE user_id=$1 AND account_id=$2 RETURNING alert_pending`, [...keys(job),page?.cursor,!!page?.more,this.options.pollSeconds,!!count && !!telegram,keep]);
       await audit(c,job,"notification_sync",page ? "ok" : "error");
       return { count, alertPending: updated.rows[0].alert_pending as boolean };
     });
@@ -281,13 +298,14 @@ export class NotificationStore {
 
   private cleanupFlags() { return [!!this.options.microsoft,!!this.options.google]; }
 
-  async claimCleanup(): Promise<CleanupJob[]> {
+  async claimCleanup(limit?: number): Promise<CleanupJob[]> {
     requireAccess(this.options.enabled);
+    const take = this.take(limit);
     const eligible = `FROM notification_cleanup t ${joins}
       WHERE ${enabled} AND ${cleanupSafe} AND t.due<=now() AND t.expires_at>clock_timestamp()
       AND (t.lease_until IS NULL OR t.lease_until<=now())`;
     const rows = await this.pool.query(`SELECT t.id,t.user_id,t.account_id ${eligible}
-      ORDER BY t.due LIMIT $3`,[...this.cleanupFlags(),this.options.batch]);
+      ORDER BY t.due LIMIT $3`,[...this.cleanupFlags(),take]);
     const jobs: CleanupJob[] = [];
     for (const {user_id:userId,account_id:accountId,id} of rows.rows) {
       const o = { userId,accountId };

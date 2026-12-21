@@ -1,19 +1,21 @@
 /**
  * Push subscription lifecycle: Gmail watch, Graph subscriptions, Graph lifecycle signals and tombstone cleanup.
  *
- * Polling is always the safety net, so reconciliation of a healthy mailbox is soft: a failure is remembered in memory for
- * a while and never blocks a sync. Lifecycle signals are hard: they are acknowledged only by a successful sync, so any
- * failure here fails the cycle and the signals stay pending for retry. Every remote step rechecks first.
+ * Polling is always the safety net, so nothing here may block a sync. Reconciliation of a healthy mailbox is soft: a
+ * failure is remembered in memory for a while. Lifecycle signals are handled first under their own short deadline. A signal
+ * that fails for a transient reason is reported back to the caller, which polls anyway and asks the repository to keep just
+ * that signal pending; a signal that fails permanently is dropped, and the soft reconciliation repairs the registration
+ * when it nears expiry. Every remote step rechecks first.
  */
 import { randomBytes } from "node:crypto";
 import { AdapterError } from "../adapters/errors.js";
-import type { CleanupJob, NotificationRepository, SyncJob } from "../db/notifications.js";
+import type { CleanupJob, Lifecycle, NotificationRepository, Subscription, SyncJob } from "../db/notifications.js";
 import { gmailStop, gmailWatch } from "./gmail.js";
 import {
-  createSubscription, deleteSubscription, GRAPH_RESOURCE, reauthorizeSubscription, readSubscription, renewSubscription,
+  createSubscription, deleteSubscription, GRAPH_RESOURCE, readSubscription, renewSubscription,
   validSubscriptionId, type GraphContext,
 } from "./graph.js";
-import type { FetchFn } from "./http.js";
+import { ProviderStatusError, type FetchFn } from "./http.js";
 import { GMAIL_RENEW_BEFORE_MS, GRAPH_RENEW_BEFORE_MS, PUSH_RETRY_ENTRIES, PUSH_RETRY_MS } from "./limits.js";
 import { abortable, cleanupStep, syncStepper } from "./step.js";
 import type { TenantResolver } from "./tenant.js";
@@ -40,6 +42,32 @@ export interface PushDeps {
 }
 
 const TOKEN_BYTES = 32;
+const KNOWN: readonly Lifecycle[] = ["reauthorizationRequired", "subscriptionRemoved", "missed"];
+const PERMANENT_CODES = new Set(["policy_blocked", "insufficient_scope", "not_implemented", "too_large"]);
+const TRANSIENT_STATUS = new Set([401, 408, 425, 429]);
+
+/**
+ * Whether a failure cannot be fixed by trying the same thing again: a refused request (400, 403, 409, ...), a policy or
+ * scope refusal, an unusable tenant. Timeouts, aborts, throttling, 5xx and rejected credentials are transient.
+ */
+export function permanentFailure(e: unknown): boolean {
+  if (e instanceof ProviderStatusError) return e.status >= 400 && e.status < 500 && !TRANSIENT_STATUS.has(e.status);
+  return e instanceof AdapterError && PERMANENT_CODES.has(e.code);
+}
+
+/** What the caller needs to know after the lifecycle step. It never throws, so polling always goes on. */
+export interface LifecycleOutcome {
+  /** At least one known signal was present. */
+  handled: boolean;
+  /** Signals that failed transiently. The caller passes them to `complete` so they are tried again. */
+  retain: Lifecycle[];
+  /** The safe code of the first failure. */
+  code?: string;
+  /** The subscription was changed (or a change failed) this cycle: the soft reconcile must not repeat it. */
+  touched: boolean;
+  /** The registration as it is now, when this step learned it. Otherwise the claimed snapshot is still current. */
+  push?: Subscription;
+}
 
 export function graphBase(value: string): string {
   let url: URL;
@@ -115,35 +143,69 @@ export class PushManager {
     }
   }
 
-  /** Hard. Acts on `job.lifecycle` before the page is acknowledged. A failure throws and keeps the signals pending. */
-  async lifecycle(job: SyncJob, signal: AbortSignal): Promise<boolean> {
-    if (job.account.provider !== "m365" || !this.deps.graph || !job.lifecycle.length) return false;
-    const signals = new Set(job.lifecycle);
-    let id = job.push?.provider === "m365" ? job.push.subscription_id : null;
+  /**
+   * Acts on `job.lifecycle` before the page is acknowledged. Reauthorization and renewal are one PATCH, never combined
+   * with `POST .../reauthorize`. A missing subscription (404) is recreated once. The signals are unordered, so the real
+   * subscription is read before it is trusted. Failures are returned, not thrown.
+   */
+  async lifecycle(job: SyncJob, signal: AbortSignal): Promise<LifecycleOutcome> {
+    const signals = new Set(job.lifecycle.filter(e => KNOWN.includes(e)));
+    const out: LifecycleOutcome = { handled: false, retain: [], touched: false };
+    if (job.account.provider !== "m365" || !this.deps.graph || !signals.size) return out;
+    out.handled = true;
+    // `missed` needs no remote call: the sync that follows continues from the stored cursor.
+    const pending = new Set(signals);
+    pending.delete("missed");
+    let state: Subscription | undefined = job.push?.provider === "m365" ? job.push : undefined;
+    let id = state?.subscription_id ?? null;
     const ctx = this.ctx(job, signal);
-    let recreated = false;
-    if (signals.has("subscriptionRemoved")) {
-      // Unordered signals: look at the real subscription before acting.
-      const expiry = id === null ? null : await readSubscription(ctx, id);
-      if (id !== null && expiry) await abortable(this.deps.repository.renewGraph(job, id, expiry), signal);
-      else { id = await this.create(job, signal); recreated = true; }
+    const adopt = (subscription: string, expiry: Date, tenant?: string) => {
+      state = { provider: "m365", subscription_id: subscription, tenant: tenant ?? state?.tenant ?? null,
+        resource: GRAPH_RESOURCE, expires_at: expiry };
+      out.push = state;
+      id = subscription;
+    };
+    try {
+      let recreated = false;
+      if (signals.has("subscriptionRemoved")) {
+        const expiry = id === null ? null : await readSubscription(ctx, id);
+        if (id !== null && expiry) {
+          await abortable(this.deps.repository.renewGraph(job, id, expiry), signal);
+          adopt(id, expiry);
+        } else {
+          out.touched = true;
+          const created = await this.create(job, signal);
+          adopt(created.id, created.expiry, created.tenant);
+          recreated = true;
+        }
+        pending.delete("subscriptionRemoved");
+      }
+      if (signals.has("reauthorizationRequired")) {
+        if (!recreated) {
+          out.touched = true;
+          const renewed = await this.renew(job, id, signal);
+          adopt(renewed.id, renewed.expiry, renewed.tenant);
+        }
+        pending.delete("reauthorizationRequired");
+      }
+    } catch (e) {
+      out.touched = true;
+      out.code = e instanceof AdapterError ? e.code : "error";
+      if (!permanentFailure(e)) out.retain = [...pending];
     }
-    if (signals.has("reauthorizationRequired") && !recreated) {
-      if (id !== null && await reauthorizeSubscription(ctx, id)) await this.renew(job, id, signal);
-      else await this.create(job, signal);
-    }
-    // `missed` needs no remote call here: the sync that follows continues from the stored cursor.
-    return true;
+    return out;
   }
 
-  private async renew(job: SyncJob, id: string, signal: AbortSignal) {
-    const expiry = await renewSubscription(this.ctx(job, signal), id);
-    if (!expiry) { await this.create(job, signal); return; }
+  /** One PATCH of the expiry. A subscription that is gone is created again, once. */
+  private async renew(job: SyncJob, id: string | null, signal: AbortSignal) {
+    const expiry = id === null ? null : await renewSubscription(this.ctx(job, signal), id);
+    if (id === null || !expiry) return this.create(job, signal);
     await abortable(this.deps.repository.renewGraph(job, id, expiry), signal);
+    return { id, expiry, tenant: undefined };
   }
 
   /** prepareGraph, create (Graph validates the URL during the call), bindGraph with the ACTUAL expiry. */
-  private async create(job: SyncJob, signal: AbortSignal): Promise<string> {
+  private async create(job: SyncJob, signal: AbortSignal): Promise<{ id: string; expiry: Date; tenant: string }> {
     const graph = this.deps.graph!;
     const account = await abortable(this.deps.repository.recheck(job), signal);
     const tenant = (await abortable(graph.tenants(job.userId, account), signal)).toLowerCase();
@@ -163,7 +225,7 @@ export class PushManager {
       await this.discard(job, created.id).catch(() => undefined);
       throw e;
     }
-    return created.id;
+    return { id: created.id, expiry: created.expiry, tenant };
   }
 
   private async discard(job: SyncJob, id: string) {

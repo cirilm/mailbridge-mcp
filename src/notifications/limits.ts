@@ -9,6 +9,8 @@ export const MAX_CURSOR_BYTES = 16384;
 /** The repository lease is two minutes. A cycle stops well before it so `complete` still holds the lease. */
 export const LEASE_MS = 120_000;
 export const DEFAULT_CYCLE_MS = 75_000;
+/** Longest a sync spends on Graph lifecycle signals. Never more than a third of the cycle, so the fetch and `complete` keep their time. */
+export const LIFECYCLE_DEADLINE_MS = 15_000;
 /** One provider request, including its body. */
 export const REQUEST_DEADLINE_MS = 15_000;
 /** Largest provider JSON response accepted by this engine. */
@@ -30,8 +32,6 @@ export const PUSH_RETRY_ENTRIES = 10_000;
 
 /** Messages older than this are never reported as new. Events dedupe for seven days, so repeats stay suppressed. */
 export const MAX_NEW_AGE_MS = 6 * 24 * 3600_000;
-/** Graph baseline reference is taken this far before completion to absorb clock skew. */
-export const GRAPH_SKEW_MS = 2 * 60_000;
 /** Graph baseline only walks messages received within this window before the first sync. */
 export const GRAPH_BASELINE_WINDOW_MS = 10 * 60_000;
 

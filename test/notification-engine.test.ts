@@ -183,8 +183,9 @@ describe.skipIf(!bin)("polling engine over a private PostgreSQL", () => {
       expect(await eventIds(db(), "m1")).toEqual([]);
       const cursor = JSON.parse((await jobRow(db(), "m1")).cursor_value);
       expect(cursor).toMatchObject({ v: 1, p: "m365", m: "delta", u: deltaLink("d1") });
-      expect(cursor.b).toBeLessThanOrEqual(Date.now() - 100_000);
-      expect(cursor.b).toBeGreaterThan(base - 200_000);
+      // The reference is the moment before the final baseline request, with no skew allowance.
+      expect(cursor.b).toBeLessThanOrEqual(Date.now());
+      expect(cursor.b).toBeGreaterThanOrEqual(base);
 
       h.net.on(r => isDelta(r) && r.url.search.includes("skiptoken=s2"), () => ({ status: 200, body: { value: [item("new2")], "@odata.deltaLink": deltaLink("d2") } }));
       h.net.on(r => isDelta(r) && r.url.search.includes("deltatoken=d1"), () => ({ status: 200, body: {

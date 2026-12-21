@@ -19,6 +19,8 @@ const EVENTS: readonly Lifecycle[] = ["reauthorizationRequired", "subscriptionRe
 const MAX_ITEMS = 1000;
 const MAX_DISTINCT = 20;
 const MAX_TOKEN_CHARS = 2048;
+/** Repository calls per request. Each is one short transaction. Anything beyond is left to polling. */
+const MAX_WAKES = 32;
 
 export interface GraphHookRequest {
   method: string;
@@ -63,9 +65,11 @@ export function createGraphHookHandler(deps: GraphHookDeps) {
     const items = typeof payload === "object" && payload !== null ? (payload as { value?: unknown }).value : undefined;
     if (!Array.isArray(items) || items.length > MAX_ITEMS) return reply(400);
 
-    // One wake per (subscription, tenant, state, event). Several notifications for one mailbox coalesce into one hint
-    // whose identity is a digest of all of them, so a retried delivery is suppressed but a batch with a new item is not.
-    const work = new Map<string, { tenant: string; subscriptionId: string; clientState: string; event?: Lifecycle; digests: Set<string> }>();
+    // Every distinct notification has its own hint, a digest of that notification alone. A retry is therefore suppressed
+    // whatever else the delivery contains or in what order, and a new item is never hidden by an old one. Notifications are
+    // grouped by (subscription, tenant, state, event) and at most MAX_WAKES hints are given to the repository per request,
+    // taken round robin over the groups in a fixed order. Polling covers the rest.
+    const work = new Map<string, { tenant: string; subscriptionId: string; clientState: string; event?: Lifecycle; hints: Set<string> }>();
     for (const item of items) {
       if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
       const n = item as Record<string, unknown>;
@@ -79,19 +83,30 @@ export function createGraphHookHandler(deps: GraphHookDeps) {
       } else if (n.changeType !== "created") continue;
       const data = typeof n.resourceData === "object" && n.resourceData !== null ? (n.resourceData as Record<string, unknown>).id : undefined;
       // Hints only suppress repeats. They never select cursor state or message IDs.
-      const digest = createHash("sha256").update(JSON.stringify([text(n.resource), text(data), text(n.subscriptionExpirationDateTime)])).digest("hex");
+      const digest = createHash("sha256").update(JSON.stringify([n.subscriptionId, event ?? "created", text(n.resource), text(data),
+        text(n.subscriptionExpirationDateTime)])).digest("hex");
       const key = JSON.stringify([n.subscriptionId, tenant, n.clientState, event ?? null]);
-      const group = work.get(key) ?? { tenant, subscriptionId: n.subscriptionId, clientState: n.clientState, event, digests: new Set<string>() };
-      group.digests.add(digest);
+      const group = work.get(key) ?? { tenant, subscriptionId: n.subscriptionId, clientState: n.clientState, event, hints: new Set<string>() };
+      group.hints.add("graph:" + digest);
       work.set(key, group);
       if (work.size > MAX_DISTINCT) return reply(400);
     }
 
     try {
-      for (const w of work.values()) {
-        await deps.repository.wakeGraph({ tenant: w.tenant, resource: GRAPH_RESOURCE, subscriptionId: w.subscriptionId,
-          clientState: w.clientState },
-          "graph:" + createHash("sha256").update(JSON.stringify([w.subscriptionId, w.event ?? "created", [...w.digests].sort()])).digest("hex"), w.event);
+      const groups = [...work].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, w]) => ({ w, hints: [...w.hints].sort() }));
+      let budget = MAX_WAKES;
+      for (let i = 0; budget > 0; i++) {
+        let more = false;
+        for (const { w, hints } of groups) {
+          const hint = hints[i];
+          if (hint === undefined) continue;
+          more = true;
+          if (budget <= 0) break;
+          budget--;
+          await deps.repository.wakeGraph({ tenant: w.tenant, resource: GRAPH_RESOURCE, subscriptionId: w.subscriptionId,
+            clientState: w.clientState }, hint, w.event);
+        }
+        if (!more) break;
       }
     } catch (error) {
       return reply((error as { code?: string }).code === "policy_blocked" ? 404 : 503);

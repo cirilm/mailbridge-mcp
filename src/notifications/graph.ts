@@ -7,6 +7,8 @@
  * the dedup horizon) are reported, because delta also returns changes to old messages.
  *
  * Subscriptions: payloads are never trusted for mail data. A subscription asks for `created` only, without resource data.
+ * Reauthorization and renewal are one PATCH of `expirationDateTime`. `POST .../reauthorize` is never used, because
+ * Microsoft advises against combining it with a renewal within ten minutes.
  */
 import { AdapterError } from "../adapters/errors.js";
 import { isSafeGraphId } from "../adapters/m365-query.js";
@@ -14,7 +16,7 @@ import type { Page } from "../db/notifications.js";
 import { buildPage, validateDeltaUrl, type GraphCursor } from "./cursor.js";
 import { GRAPH_ORIGIN, isRecord, providerRequest, ProviderStatusError, type FetchFn } from "./http.js";
 import {
-  GRAPH_BASELINE_WINDOW_MS, GRAPH_LIFETIME_MS, GRAPH_SKEW_MS, MAX_NEW_AGE_MS, MAX_PAGE_IDS, MAX_PAGE_REQUESTS, MAX_REMOTE_EXPIRY_MS,
+  GRAPH_BASELINE_WINDOW_MS, GRAPH_LIFETIME_MS, MAX_NEW_AGE_MS, MAX_PAGE_IDS, MAX_PAGE_REQUESTS, MAX_REMOTE_EXPIRY_MS,
 } from "./limits.js";
 import type { Stepper } from "./types.js";
 
@@ -52,6 +54,10 @@ export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefi
   let reference = cursor?.b;
   const ids = new Set<string>();
   for (let request = 0; request < MAX_PAGE_REQUESTS; request++) {
+    // Taken before the request: whatever the response holds was received no later than this plus the request time, and
+    // anything that arrives afterwards is received after it. No skew allowance, so an old message that delta returns
+    // again after an update is never mistaken for new mail.
+    const requested = ctx.now();
     let parsed;
     try {
       parsed = await ctx.step.run(async ({ account, creds }) => parsePage(
@@ -62,6 +68,8 @@ export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefi
     } catch (e) {
       // 410 means the delta state expired. Start again silently from a fresh window.
       if (e instanceof ProviderStatusError && e.status === 410) {
+        // IDs gathered from earlier pages belong to the expired state: drop them with it, silently.
+        ids.clear();
         mode = "base";
         reference = undefined;
         url = initialUrl(ctx.now());
@@ -80,8 +88,8 @@ export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefi
       url = parsed.next;
       continue;
     }
-    // Baseline completes here. Count messages from slightly before now as new to absorb clock skew.
-    if (mode === "base") reference = now - GRAPH_SKEW_MS;
+    // Baseline completes here. Only messages received from now on count as new.
+    if (mode === "base") reference = requested;
     return buildPage({ p: "m365", m: "delta", u: parsed.delta!, b: reference! }, ids);
   }
   return buildPage({ p: "m365", m: mode, u: url, ...(reference === undefined ? {} : { b: reference }) }, ids, true);
@@ -147,23 +155,6 @@ export async function readSubscription(ctx: GraphContext, id: string): Promise<D
       return parseExpiry(json.expirationDateTime, ctx.now());
     } catch (e) {
       if (e instanceof ProviderStatusError && e.status === 404) return null;
-      throw e;
-    }
-  });
-}
-
-/** POST reauthorize. `false` when the subscription no longer exists. */
-export async function reauthorizeSubscription(ctx: GraphContext, id: string): Promise<boolean> {
-  if (!validSubscriptionId(id)) throw bad();
-  return ctx.step.run(async ({ creds }) => {
-    try {
-      await providerRequest({
-        method: "POST", url: `${SUBSCRIPTIONS}/${encodeURIComponent(id)}/reauthorize`, token: creds.accessToken ?? "",
-        signal: ctx.signal, fetchImpl: ctx.fetchImpl,
-      });
-      return true;
-    } catch (e) {
-      if (e instanceof ProviderStatusError && e.status === 404) return false;
       throw e;
     }
   });

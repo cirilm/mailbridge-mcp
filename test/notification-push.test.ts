@@ -162,14 +162,16 @@ describe("Microsoft Graph webhook handling", () => {
     expect(hint).toMatch(/^graph:[0-9a-f]{64}$/);
     expect(event).toBeUndefined();
     expect(JSON.stringify(repository.wakeGraph.mock.calls)).not.toMatch(/AAA|secret-ish|Users\/x/);
-    // A retried delivery has the same hint; a batch with a further item has another.
+    // A retried delivery has the same hint. Every notification has its own hint, so a batch gives one call per item.
     await handle(post());
     expect(repository.wakeGraph.mock.calls[1]![1]).toBe(hint);
     const more = { method: "POST", nonce, contentType: "application/json", body: JSON.stringify({ value: [1, 2].map(i =>
       ({ subscriptionId: "sub-1", tenantId: tenant, clientState: state, changeType: "created", resource: "Users/x/Messages/B" + i })) }) };
     await handle(more);
-    expect(repository.wakeGraph).toHaveBeenCalledTimes(3);
-    expect(repository.wakeGraph.mock.calls[2]![1]).not.toBe(hint);
+    expect(repository.wakeGraph).toHaveBeenCalledTimes(4);
+    const fresh = repository.wakeGraph.mock.calls.slice(2).map(c => c[1] as string);
+    expect(new Set(fresh).size).toBe(2);
+    expect(fresh).not.toContain(hint);
   });
 
   it("maps lifecycle signals and ignores everything malformed", async () => {
