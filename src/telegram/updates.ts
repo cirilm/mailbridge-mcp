@@ -14,7 +14,7 @@ const TEXT = {
   invalid: "This request is not valid.",
   notProcessed: "This request could not be processed. It may have expired or already been handled.",
   stillProcessing: "Still processing. Check the message in a moment.",
-  approved: "Approved. Sending…",
+  approved: "Approval recorded.",
   rejected: "Rejected.",
   alreadyApproved: "Already approved. Waiting for the send result.",
   expired: "This request has expired.",

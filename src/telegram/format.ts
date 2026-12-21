@@ -97,7 +97,7 @@ export function finalText(outcome: FinalOutcome, approvalId: string): string {
     case "rejected":
       return `Rejected. The email was not sent.\n${ref}`;
     case "expired":
-      return `Expired. The email was not approved and was not sent.\n${ref}`;
+      return `Expired. The email was not sent.\n${ref}`;
     case "failed":
       return `The send did not complete or could not be confirmed. Check the Sent folder before sending again. It will not be retried automatically.\n${ref}`;
   }

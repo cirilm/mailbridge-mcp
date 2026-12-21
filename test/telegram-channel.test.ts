@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { approvalText, clip, finalText, staleText } from "../src/telegram/format.js";
+import { approvalText, clip, finalText, shortRef, staleText } from "../src/telegram/format.js";
 import { botApiTransport } from "../src/telegram/transport.js";
 import { FakePg, NOW, OWNER, type FakeTransport, harness, requestFor } from "./telegram-fakes.js";
 
@@ -54,7 +54,10 @@ describe("approval text", () => {
   it("closes each outcome with wording that is true, and the failed wording is safe for an unknown send", () => {
     expect(finalText("sent", "ap-1")).toMatch(/was sent/);
     expect(finalText("rejected", "ap-1")).toMatch(/not sent/);
-    expect(finalText("expired", "ap-1")).toMatch(/not approved and was not sent/);
+    const expired = finalText("expired", "ap-1");
+    expect(expired).toBe(`Expired. The email was not sent.\nRef: ${shortRef("ap-1")}`);
+    // Expiry can follow an approval that was recorded but not yet submitted, so it must not claim non-approval.
+    expect(expired).not.toMatch(/not approved/i);
     const failed = finalText("failed", "ap-1");
     expect(failed).toMatch(/could not be confirmed/);
     expect(failed).toMatch(/Check the Sent folder/);

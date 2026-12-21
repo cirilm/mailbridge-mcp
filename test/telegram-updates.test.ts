@@ -20,7 +20,9 @@ describe("button presses", () => {
     expect(h.sink.calls).toEqual([
       { approvalId: "ap-1", decision: "approve", telegramUserId: OWNER.tg, chatId: OWNER.tg, messageId: "100" },
     ]);
-    expect(lastAnswer(h)).toBe("Approved. Sending…");
+    expect(lastAnswer(h)).toBe("Approval recorded.");
+    // The sink may already have finished, so the press answer must not claim that a send is still under way.
+    expect(lastAnswer(h)).not.toMatch(/sending/i);
     expect(h.transport.answers).toHaveLength(1);
     // Nothing is edited or finalized: the send result is not known yet, and an interim edit could overwrite it.
     expect(h.transport.edits).toHaveLength(0);
@@ -246,7 +248,7 @@ describe("button presses", () => {
     const h = await delivered();
     h.transport.failEdit = true;
     await h.tg.handleUpdate(callbackUpdate({ data: "a:ap-1" }));
-    expect(lastAnswer(h)).toBe("Approved. Sending…");
+    expect(lastAnswer(h)).toBe("Approval recorded.");
     expect(h.sink.calls).toHaveLength(1);
   });
 
