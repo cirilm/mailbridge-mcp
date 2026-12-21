@@ -3,20 +3,27 @@
  * credential and no message content, and it is never trusted: anything malformed, oversized or from another provider
  * decodes to `undefined`, which the caller treats as a reset (silent baseline).
  */
+import { createHash } from "node:crypto";
 import { AdapterError } from "../adapters/errors.js";
 import type { Page } from "../db/notifications.js";
 import { classify, GRAPH_ORIGIN } from "./http.js";
-import { MAX_CURSOR_BYTES, MAX_ID_BYTES, MAX_PAGE_IDS } from "./limits.js";
+import { MAX_BASELINE_DIGESTS, MAX_CURSOR_BYTES, MAX_ID_BYTES, MAX_PAGE_IDS } from "./limits.js";
 
 export type GmailCursor = { p: "gmail"; h: string; t?: string; s?: number };
-/** `base` walks the first delta silently. `delta` reports. `b` is the earliest receive time (ms) that counts as new. */
-export type GraphCursor = { p: "m365"; m: "base" | "delta"; u: string; b?: number };
+/**
+ * `base` walks the first delta silently. `delta` reports. `b` is the earliest receive time (ms) that counts as new. It is
+ * fixed when the baseline starts and kept until the cursor is reset. `x` lists digests of the baseline messages received
+ * at or after `b`, so a later update of one is not mistaken for new mail; `e` is an upper bound of their receive times
+ * (always present with `x`), after which the list is dropped.
+ */
+export type GraphCursor = { p: "m365"; m: "base" | "delta"; u: string; b?: number; x?: string[]; e?: number };
 export type ImapCursor = { p: "imap"; y: number; n: number };
 export type Cursor = GmailCursor | GraphCursor | ImapCursor;
 
 const HISTORY = /^[1-9][0-9]{0,19}$/;
 const TOKEN = /^[A-Za-z0-9_.~+/=:%-]{1,2048}$/;
 const MAX_URL_CHARS = 12000;
+const DIGEST = /^[A-Za-z0-9_-]{16}$/;
 const UINT32 = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n > 0 && n <= 0xffffffff;
 
 export const validHistoryId = (v: unknown): v is string => typeof v === "string" && HISTORY.test(v);
@@ -47,6 +54,9 @@ export function validateDeltaUrl(raw: unknown): string {
   return url.href;
 }
 
+/** An opaque, fixed-size digest of an opaque message ID. Never reversible into the ID, never contains content. */
+export const idDigest = (id: string): string => createHash("sha256").update(id).digest("base64url").slice(0, 16);
+
 export function encodeCursor(cursor: Cursor): string {
   const text = JSON.stringify({ v: 1, ...cursor });
   if (Buffer.byteLength(text) > MAX_CURSOR_BYTES) throw new AdapterError("too_large");
@@ -71,12 +81,19 @@ export function decodeCursor(raw: string | null | undefined, provider: Cursor["p
     return { p: "gmail", h: c.h, ...(c.t === undefined ? {} : { t: c.t as string }), ...(c.s === undefined ? {} : { s: c.s as number }) };
   }
   if (provider === "m365") {
-    if (!only("m", "u", "b") || (c.m !== "base" && c.m !== "delta")) return undefined;
-    if (c.b !== undefined && (typeof c.b !== "number" || !Number.isSafeInteger(c.b) || c.b < 0)) return undefined;
+    if (!only("m", "u", "b", "x", "e") || (c.m !== "base" && c.m !== "delta")) return undefined;
+    const time = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+    if (c.b !== undefined && !time(c.b)) return undefined;
     if (c.m === "delta" && c.b === undefined) return undefined;
+    // The digest list needs a reference time and an expiry bound, and is never empty (it is simply left out).
+    if ((c.x === undefined) !== (c.e === undefined) || (c.x !== undefined && c.b === undefined)) return undefined;
+    if (c.e !== undefined && !time(c.e)) return undefined;
+    if (c.x !== undefined && (!Array.isArray(c.x) || c.x.length < 1 || c.x.length > MAX_BASELINE_DIGESTS ||
+        !c.x.every(d => typeof d === "string" && DIGEST.test(d)) || new Set(c.x).size !== c.x.length)) return undefined;
     let u: string;
     try { u = validateDeltaUrl(c.u); } catch { return undefined; }
-    return { p: "m365", m: c.m, u, ...(c.b === undefined ? {} : { b: c.b as number }) };
+    return { p: "m365", m: c.m, u, ...(c.b === undefined ? {} : { b: c.b as number }),
+      ...(c.x === undefined ? {} : { x: c.x as string[], e: c.e as number }) };
   }
   if (!only("y", "n") || !UINT32(c.y) || !UINT32(c.n)) return undefined;
   return { p: "imap", y: c.y, n: c.n };

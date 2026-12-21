@@ -3,8 +3,18 @@
  *
  * Delta: the first sync walks a short recent window silently and keeps only the state URL. Every continuation URL is
  * validated (exact HTTPS Graph origin, this user's inbox delta path, one state token) before it is stored or followed,
- * and redirects are never followed. Only IDs of messages received after the baseline reference time (and not older than
- * the dedup horizon) are reported, because delta also returns changes to old messages.
+ * and redirects are never followed. Only IDs of messages received at or after the baseline reference time (and not older
+ * than the dedup horizon) are reported, because delta also returns changes to old messages.
+ *
+ * The reference time is read when the first baseline request starts (before any credential wait) and is then frozen: it
+ * is persisted in the cursor through every baseline continuation and every later sync, and only a 410 (expired state)
+ * discards it. Baseline messages received at or after it are not reported, but they are remembered as bounded digests of
+ * their opaque IDs in the cursor (`x`), so a later update of one of them is not mistaken for new mail. A message that
+ * arrives after the reference time but is not part of the baseline is reported when delta first shows it. Baseline items
+ * never become events. The digests are dropped once the newest of them is outside the dedup horizon. When they do not fit
+ * (`MAX_BASELINE_DIGESTS` or the cursor byte limit) the reference time moves up to the newest baseline response time and
+ * the list is dropped: everything received before that is then suppressed, so an ambiguous message received in between is
+ * never alerted (at most such a few messages are missed) and polling itself is unaffected.
  *
  * Subscriptions: payloads are never trusted for mail data. A subscription asks for `created` only, without resource data.
  * Reauthorization and renewal are one PATCH of `expirationDateTime`. `POST .../reauthorize` is never used, because
@@ -13,10 +23,11 @@
 import { AdapterError } from "../adapters/errors.js";
 import { isSafeGraphId } from "../adapters/m365-query.js";
 import type { Page } from "../db/notifications.js";
-import { buildPage, validateDeltaUrl, type GraphCursor } from "./cursor.js";
+import { buildPage, idDigest, validateDeltaUrl, type GraphCursor } from "./cursor.js";
 import { GRAPH_ORIGIN, isRecord, providerRequest, ProviderStatusError, type FetchFn } from "./http.js";
 import {
-  GRAPH_BASELINE_WINDOW_MS, GRAPH_LIFETIME_MS, MAX_NEW_AGE_MS, MAX_PAGE_IDS, MAX_PAGE_REQUESTS, MAX_REMOTE_EXPIRY_MS,
+  GRAPH_BASELINE_WINDOW_MS, GRAPH_LIFETIME_MS, MAX_BASELINE_DIGESTS, MAX_CURSOR_BYTES, MAX_NEW_AGE_MS, MAX_PAGE_IDS,
+  MAX_PAGE_REQUESTS, MAX_REMOTE_EXPIRY_MS,
 } from "./limits.js";
 import type { Stepper } from "./types.js";
 
@@ -48,16 +59,35 @@ function parsePage(json: unknown, accountId: string) {
   return { items, next: next === undefined ? undefined : validateDeltaUrl(next), delta: delta === undefined ? undefined : validateDeltaUrl(delta) };
 }
 
+/**
+ * The cursor to store. Baseline digests are kept only while they fit and while some of them can still matter. Otherwise
+ * the reference time moves up to `seenUntil` (an upper bound of their receive times), which suppresses all of them, and
+ * every other message received before it, instead of remembering them.
+ */
+function graphCursor(mode: "base" | "delta", u: string, reference: number | undefined, seen: ReadonlySet<string>,
+  seenUntil: number | undefined, now: number): GraphCursor {
+  const head: GraphCursor = { p: "m365", m: mode, u, ...(reference === undefined ? {} : { b: reference }) };
+  if (!seen.size || seenUntil === undefined || reference === undefined) return head;
+  if (seenUntil + MAX_NEW_AGE_MS >= now && seen.size <= MAX_BASELINE_DIGESTS) {
+    const full: GraphCursor = { ...head, x: [...seen], e: seenUntil };
+    if (Buffer.byteLength(JSON.stringify({ v: 1, ...full })) <= MAX_CURSOR_BYTES) return full;
+  }
+  return { ...head, b: Math.max(reference, seenUntil) };
+}
+
 export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefined): Promise<Page> {
   let mode: "base" | "delta" = cursor?.m ?? "base";
   let url = cursor?.u ?? initialUrl(ctx.now());
   let reference = cursor?.b;
+  const seen = new Set(cursor?.x ?? []);
+  let seenUntil = cursor?.e;
   const ids = new Set<string>();
   for (let request = 0; request < MAX_PAGE_REQUESTS; request++) {
-    // Taken before the request: whatever the response holds was received no later than this plus the request time, and
-    // anything that arrives afterwards is received after it. No skew allowance, so an old message that delta returns
-    // again after an update is never mistaken for new mail.
+    // Taken before the request (and before any credential wait): whatever the response holds was received no later than
+    // this plus the request time, and anything that arrives afterwards is received after it. No skew allowance, so an old
+    // message that delta returns again after an update is never mistaken for new mail. The baseline reads it once.
     const requested = ctx.now();
+    if (mode === "base" && reference === undefined) reference = requested;
     let parsed;
     try {
       parsed = await ctx.step.run(async ({ account, creds }) => parsePage(
@@ -68,8 +98,10 @@ export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefi
     } catch (e) {
       // 410 means the delta state expired. Start again silently from a fresh window.
       if (e instanceof ProviderStatusError && e.status === 410) {
-        // IDs gathered from earlier pages belong to the expired state: drop them with it, silently.
+        // IDs gathered from earlier pages, the reference time and the remembered baseline belong to the expired state.
         ids.clear();
+        seen.clear();
+        seenUntil = undefined;
         mode = "base";
         reference = undefined;
         url = initialUrl(ctx.now());
@@ -78,21 +110,28 @@ export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefi
       throw e;
     }
     const now = ctx.now();
-    const fresh = mode === "base" ? [] : parsed.items.filter(i => Number.isFinite(i.received) &&
-      i.received >= (reference ?? Infinity) && i.received >= now - MAX_NEW_AGE_MS).map(i => i.id);
+    let fresh: string[] = [];
+    if (mode === "base") {
+      // Silent, but remember what the baseline already showed after the reference time.
+      for (const i of parsed.items) {
+        if (Number.isFinite(i.received) && i.received >= reference!) { seen.add(idDigest(i.id)); seenUntil = now; }
+      }
+    } else {
+      fresh = parsed.items.filter(i => Number.isFinite(i.received) && i.received >= reference! &&
+        i.received >= now - MAX_NEW_AGE_MS && !seen.has(idDigest(i.id))).map(i => i.id);
+    }
     if (ids.size > 0 && ids.size + fresh.length > MAX_PAGE_IDS) {
-      return buildPage({ p: "m365", m: mode, u: url, ...(reference === undefined ? {} : { b: reference }) }, ids, true);
+      return buildPage(graphCursor(mode, url, reference, seen, seenUntil, now), ids, true);
     }
     for (const id of fresh) ids.add(id);
     if (parsed.next) {
       url = parsed.next;
       continue;
     }
-    // Baseline completes here. Only messages received from now on count as new.
-    if (mode === "base") reference = requested;
-    return buildPage({ p: "m365", m: "delta", u: parsed.delta!, b: reference! }, ids);
+    // The baseline is complete. Only messages received at or after the frozen reference time count as new.
+    return buildPage(graphCursor("delta", parsed.delta!, reference, seen, seenUntil, now), ids);
   }
-  return buildPage({ p: "m365", m: mode, u: url, ...(reference === undefined ? {} : { b: reference }) }, ids, true);
+  return buildPage(graphCursor(mode, url, reference, seen, seenUntil, ctx.now()), ids, true);
 }
 
 /** An actual expiry from Graph, bounded to something believable. */

@@ -208,12 +208,15 @@ describe.skipIf(!bin)("polling engine over a private PostgreSQL", () => {
       expect(await eventIds(db(), "m1")).toEqual([]);
       const row = await jobRow(db(), "m1");
       expect(JSON.parse(row.cursor_value)).toMatchObject({ m: "base", u: nextLink("n8") });
-      expect(JSON.parse(row.cursor_value).b).toBeUndefined();
+      // The reference time is fixed by the first baseline request and kept through the continuation.
+      const frozen = JSON.parse(row.cursor_value).b as number;
+      expect(frozen).toBeGreaterThan(0);
+      expect(JSON.parse(row.cursor_value).x).toHaveLength(8);
       h.net.on(isDelta, () => ({ status: 200, body: { value: [item("late")], "@odata.deltaLink": deltaLink("end") } }));
       await due(db());
       await h.engine.runOnce();
       expect(await eventIds(db(), "m1")).toEqual([]);
-      expect(JSON.parse((await jobRow(db(), "m1")).cursor_value)).toMatchObject({ m: "delta", u: deltaLink("end") });
+      expect(JSON.parse((await jobRow(db(), "m1")).cursor_value)).toMatchObject({ m: "delta", u: deltaLink("end"), b: frozen });
     });
 
     it("leaves a page unconsumed when it would overflow the 500 IDs and resumes at that page", async () => {

@@ -32,6 +32,11 @@ export const PUSH_RETRY_ENTRIES = 10_000;
 
 /** Messages older than this are never reported as new. Events dedupe for seven days, so repeats stay suppressed. */
 export const MAX_NEW_AGE_MS = 6 * 24 * 3600_000;
+/**
+ * Most opaque ID digests a Graph cursor remembers from the baseline (messages received at or after its reference time).
+ * The byte limit of the cursor applies as well. Beyond either, the cursor falls back to a later reference time instead.
+ */
+export const MAX_BASELINE_DIGESTS = 512;
 /** Graph baseline only walks messages received within this window before the first sync. */
 export const GRAPH_BASELINE_WINDOW_MS = 10 * 60_000;
 

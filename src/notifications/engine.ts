@@ -2,9 +2,10 @@
  * The polling worker. Each pass claims only as many jobs as it has free slots (never more than the repository batch),
  * syncs them under their lease and a hard deadline counted from before the claim, handles lifecycle signals under their
  * own short deadline, reconciles push registrations, completes with a page (or `null` on failure), consumes at most one
- * generic alert under a bounded wait, removes claimed tombstones and prunes. Polling never waits for push: a failing
- * lifecycle call is reported and its signal kept for the next claim while the mailbox is polled as usual. Nothing here
- * logs. Failures are reported only as fixed event names and error codes.
+ * generic alert under a bounded wait, removes claimed tombstones and prunes. A shutdown before an alert is dispatched
+ * drops that alert as an error and never sends it. Polling never waits for push: a failing lifecycle call is reported
+ * and its signal kept for the next claim while the mailbox is polled as usual. Nothing here logs. Failures are reported
+ * only as fixed event names and error codes.
  */
 import { AdapterError } from "../adapters/errors.js";
 import type { CleanupJob, Lifecycle, NotificationRepository, Page, SyncJob } from "../db/notifications.js";
@@ -183,8 +184,11 @@ export class NotificationEngine {
 
   /**
    * After every successful sync, including empty ones. The repository enforces one alert per mailbox per minute and
-   * consumes it before dispatch, so it is never retried. The wait is bounded by a deadline and by shutdown even when the
-   * callback ignores its signal: the outcome is then "unknown", because delivery may have happened.
+   * consumes it before dispatch, so it is never retried. Cancellation is checked after the claim and again inside the
+   * scheduled callback immediately before `send`: shutdown (or the deadline) in either place means nothing was dispatched,
+   * which is recorded as "error" (a definite non-delivery, the claimed alert is dropped, never retried). Only an abort
+   * after `send` started records "unknown", because delivery may have happened. The wait is bounded by the deadline and by
+   * shutdown even when the callback ignores its signal.
    */
   private async alert(job: SyncJob, caller: AbortSignal | undefined) {
     const send = this.o.alert;
@@ -193,6 +197,12 @@ export class NotificationEngine {
     let chat: string | undefined;
     try { chat = await this.o.repository.takeAlert(owner); } catch { return; }
     if (!chat) return;
+    const finish = async (outcome: AlertResult) => {
+      this.emit({ type: "alert", outcome: outcome === "ok" ? "ok" : "error" });
+      await this.o.repository.alertOutcome(owner, outcome).catch(() => undefined);
+    };
+    // Shutdown while the alert was being claimed: the claim consumed it, so it is dropped, and nothing is sent.
+    if (caller?.aborted) { await finish("error"); return; }
     const own = AbortSignal.timeout(this.alertMs);
     const signal = caller ? AbortSignal.any([caller, own]) : own;
     let release = () => {};
@@ -202,16 +212,21 @@ export class NotificationEngine {
       signal.addEventListener("abort", stop, { once: true });
       release = () => signal.removeEventListener("abort", stop);
     });
+    let dispatched = false;
     let outcome: AlertResult;
     try {
-      const call = Promise.resolve().then(() => send({ ...owner, chat }, signal));
+      const call = Promise.resolve().then(() => {
+        // The last point before dispatch. An abort between the claim and here must not send.
+        if (signal.aborted) throw new Error("not dispatched");
+        dispatched = true;
+        return send({ ...owner, chat }, signal);
+      });
       call.catch(() => undefined); // A late failure of an abandoned call must not surface.
       const value = await Promise.race([call, aborted]);
-      outcome = value === ABORTED ? "unknown" : value ?? "ok";
+      outcome = value === ABORTED ? (dispatched ? "unknown" : "error") : value ?? "ok";
     } catch { outcome = "error"; } finally { release(); }
     if (outcome !== "ok" && outcome !== "error" && outcome !== "unknown") outcome = "unknown";
-    this.emit({ type: "alert", outcome: outcome === "ok" ? "ok" : "error" });
-    await this.o.repository.alertOutcome(owner, outcome).catch(() => undefined);
+    await finish(outcome);
   }
 
   private async cleanup(job: CleanupJob, caller: AbortSignal | undefined, result: CycleResult, claimStarted: number) {

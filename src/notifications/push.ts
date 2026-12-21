@@ -4,8 +4,9 @@
  * Polling is always the safety net, so nothing here may block a sync. Reconciliation of a healthy mailbox is soft: a
  * failure is remembered in memory for a while. Lifecycle signals are handled first under their own short deadline. A signal
  * that fails for a transient reason is reported back to the caller, which polls anyway and asks the repository to keep just
- * that signal pending; a signal that fails permanently is dropped, and the soft reconciliation repairs the registration
- * when it nears expiry. Every remote step rechecks first.
+ * that signal (and every signal not yet attempted) pending; a signal that fails permanently is dropped, and the soft
+ * reconciliation repairs the registration when it nears expiry. The first failure ends the lifecycle step, so a later
+ * signal is never attempted in the same cycle and is never dropped on account of an earlier one. Every remote step rechecks first.
  */
 import { randomBytes } from "node:crypto";
 import { AdapterError } from "../adapters/errors.js";
@@ -159,6 +160,9 @@ export class PushManager {
     let state: Subscription | undefined = job.push?.provider === "m365" ? job.push : undefined;
     let id = state?.subscription_id ?? null;
     const ctx = this.ctx(job, signal);
+    // The signal being attempted right now. Signals are handled in a fixed order and the first failure stops the cycle, so
+    // everything after `current` was never attempted.
+    let current: Lifecycle | undefined;
     const adopt = (subscription: string, expiry: Date, tenant?: string) => {
       state = { provider: "m365", subscription_id: subscription, tenant: tenant ?? state?.tenant ?? null,
         resource: GRAPH_RESOURCE, expires_at: expiry };
@@ -168,6 +172,7 @@ export class PushManager {
     try {
       let recreated = false;
       if (signals.has("subscriptionRemoved")) {
+        current = "subscriptionRemoved";
         const expiry = id === null ? null : await readSubscription(ctx, id);
         if (id !== null && expiry) {
           await abortable(this.deps.repository.renewGraph(job, id, expiry), signal);
@@ -179,19 +184,25 @@ export class PushManager {
           recreated = true;
         }
         pending.delete("subscriptionRemoved");
+        current = undefined;
       }
       if (signals.has("reauthorizationRequired")) {
+        current = "reauthorizationRequired";
         if (!recreated) {
           out.touched = true;
           const renewed = await this.renew(job, id, signal);
           adopt(renewed.id, renewed.expiry, renewed.tenant);
         }
         pending.delete("reauthorizationRequired");
+        current = undefined;
       }
     } catch (e) {
       out.touched = true;
       out.code = e instanceof AdapterError ? e.code : "error";
-      if (!permanentFailure(e)) out.retain = [...pending];
+      // A permanent failure drops only the signal that was attempted. A transient one keeps it too. Signals that were not
+      // reached stay pending either way: a refusal of one says nothing about the next.
+      if (current !== undefined && permanentFailure(e)) pending.delete(current);
+      out.retain = [...pending];
     }
     return out;
   }
