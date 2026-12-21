@@ -19,7 +19,7 @@ const snapshot: DraftSnapshot = {
   bcc: [{ email: "secret@example.test" }], provider: "gmail", rawMime: Buffer.from("synthetic"),
   attachments: [], subject: "private", bodyText: "body", contentHash: "untrusted",
 };
-const approvalId = "a".repeat(64);
+const approvalId = "A-_".repeat(14) + "A";
 const input = { approvalId, telegramUserId: "1", chatId: "1", messageId: "2", decision: "approve" } as const;
 const close: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const f of close.splice(0)) await f(); });
@@ -119,10 +119,22 @@ it("returns pending only and never passes Bcc addresses, bodies or content hashe
     recipients: ["to@example.test", "cc@example.test"], bccCount: 1, subject: "private", attachmentNames: [], expiresAt: 123,
   });
   expect(h.send).not.toHaveBeenCalled();
-  await Promise.all(Array.from({ length: 10 }, () => h.service.onDecision(input)));
+  await h.service.onDecision(input);
   expect(h.store.claim).toHaveBeenCalledBefore(h.send);
   expect(h.send).toHaveBeenCalledTimes(1);
   expect(h.store.finish).toHaveBeenCalledWith("u", approvalId, "sending", "sent", undefined);
+});
+
+it.each(["rejected", "failed", "sent"])("keeps a committed %s decision when Telegram fails", async (outcome) => {
+  const h = await setup();
+  h.channel.finalize.mockRejectedValueOnce(new Error("offline"));
+  if (outcome === "failed") h.account.sendPolicy = "draft_only";
+  const decision = outcome === "rejected" ? "reject" : "approve";
+  await expect(h.service.onDecision({ ...input, decision })).resolves.toBeUndefined();
+  await expect(h.service.onDecision(input)).rejects.toThrow("Approval decision not recorded");
+  expect(h.channel.finalize).toHaveBeenCalledExactlyOnceWith(approvalId, outcome);
+  expect(h.send).toHaveBeenCalledTimes(outcome === "sent" ? 1 : 0);
+  if (outcome === "failed") expect(h.store.finish).toHaveBeenCalledWith("u", approvalId, "approved", "failed");
 });
 
 it.each(["changed", "policy", "expired", "reject", "ambiguous"])("stops on %s and never retries", async (fault) => {
@@ -132,7 +144,7 @@ it.each(["changed", "policy", "expired", "reject", "ambiguous"])("stops on %s an
   if (fault === "expired") h.store.claim.mockRejectedValue(new AdapterError("invalid_draft"));
   if (fault === "ambiguous") h.send.mockRejectedValue(new Error("socket closed"));
   await h.service.onDecision({ ...input, decision: fault === "reject" ? "reject" : "approve" });
-  await h.service.onDecision(input);
+  await expect(h.service.onDecision(input)).rejects.toThrow("Approval decision not recorded");
   if (fault === "ambiguous") {
     expect(h.send).toHaveBeenCalledTimes(1);
     expect(h.store.finish).toHaveBeenCalledWith("u", approvalId, "sending", "unknown", undefined);

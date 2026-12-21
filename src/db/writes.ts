@@ -134,7 +134,7 @@ export class WriteStore {
         SELECT $1,$2,$3,$4,$5,$6,slot FROM generate_series(1,5) AS slot
         WHERE NOT EXISTS (SELECT FROM send_intents WHERE user_id=$1 AND status IN ('pending','approved') AND pending_slot=slot)
         ORDER BY slot LIMIT 1 RETURNING approval_id,${expiry}`,
-        [a.userId, a.accountId, d.draftId, hash, idempotency, randomBytes(32).toString("hex")]);
+        [a.userId, a.accountId, d.draftId, hash, idempotency, randomBytes(32).toString("base64url")]);
       const row = inserted.rows[0];
       if (!row) throw new AdapterError("rate_limited");
       await audit(c, a, "send_draft", "pending", d);
@@ -145,7 +145,7 @@ export class WriteStore {
   /** Lock owner first, then the exact delivery. No provider calls inside transactions. */
   async decide(input: Decision): Promise<Intent | undefined> {
     const { approvalId, telegramUserId, chatId, messageId, decision } = input;
-    if (typeof approvalId !== "string" || !/^[a-f0-9]{64}$/.test(approvalId) || typeof telegramUserId !== "string" || telegramUserId !== chatId ||
+    if (typeof approvalId !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(approvalId) || typeof telegramUserId !== "string" || telegramUserId !== chatId ||
         typeof messageId !== "string" || ![chatId, messageId].every((v) => /^[1-9]\d{0,19}$/.test(v)) ||
         (decision !== "approve" && decision !== "reject")) return;
     return this.transaction(async (c) => {

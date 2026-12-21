@@ -169,17 +169,25 @@ export class ApprovalService implements ApprovalDecisionSink {
   constructor(private readonly store: Writes, private readonly channel: ApprovalChannel,
     private readonly adapterFor: ToolDeps["adapterFor"], private readonly context: (userId: string) => ToolContext) {}
 
+  private async finalize(...args: Parameters<ApprovalChannel["finalize"]>) {
+    try {
+      await this.channel.finalize(...args);
+    } catch {
+      // The outcome is committed. Recovery can retry the Telegram update.
+    }
+  }
+
   async recover() {
     for (const row of await this.store.recover()) {
-      await this.channel.finalize(row.approval_id, row.outcome).catch(() => undefined);
+      await this.finalize(row.approval_id, row.outcome);
     }
   }
 
   async onDecision(input: Parameters<ApprovalDecisionSink["onDecision"]>[0]): Promise<void> {
     const intent = await this.store.decide(input);
-    if (!intent) return;
+    if (!intent) throw new Error("Approval decision not recorded");
     if (input.decision === "reject") {
-      await this.channel.finalize(input.approvalId, "rejected");
+      await this.finalize(input.approvalId, "rejected");
       return;
     }
 
@@ -198,7 +206,7 @@ export class ApprovalService implements ApprovalDecisionSink {
       submit = () => adapter.sendDraft(checked, creds, approved, AbortSignal.timeout(30_000));
     } catch {
       if (await this.store.finish(intent.userId, intent.approvalId, "approved", "failed")) {
-        await this.channel.finalize(intent.approvalId, "failed");
+        await this.finalize(intent.approvalId, "failed");
       }
       return;
     }
@@ -214,7 +222,7 @@ export class ApprovalService implements ApprovalDecisionSink {
       outcome = e instanceof AdapterError && e.code !== "send_unknown" ? "failed" : "unknown";
     }
     if (await this.store.finish(intent.userId, intent.approvalId, "sending", outcome, messageId)) {
-      await this.channel.finalize(intent.approvalId, outcome === "sent" ? "sent" : "failed");
+      await this.finalize(intent.approvalId, outcome === "sent" ? "sent" : "failed");
     }
   }
 }

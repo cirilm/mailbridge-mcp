@@ -60,11 +60,13 @@ describe.skipIf(!bin)("isolated PostgreSQL approval transactions", () => {
   async function status() {
     return (await pool.query("SELECT status FROM send_intents")).rows[0].status;
   }
-  it("binds the private delivery, serializes callbacks and commits the single winning claim before I/O", async () => {
+  it.each(["approve-only", "mixed"])("binds the delivery and commits one winner before I/O for %s callbacks", async (mode) => {
     await store.writes.begin(account);
     const input = await deliver();
+    expect(input.approvalId).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    for (const prefix of ["a:", "r:"]) expect(Buffer.byteLength(prefix + input.approvalId)).toBe(45);
     for (const diff of [{ messageId: "4" }, { telegramUserId: "2" }, { chatId: "2" }, { telegramUserId: "2", chatId: "2" },
-      { approvalId: "b".repeat(64) }]) {
+      { approvalId: "b".repeat(43) }]) {
       expect(await store.writes.decide({ ...input, ...diff })).toBeUndefined();
     }
     const adapter = new GmailAdapter();
@@ -78,7 +80,20 @@ describe.skipIf(!bin)("isolated PostgreSQL approval transactions", () => {
       userId, getAccount: (id) => store.getAccount(userId, id), listAccounts: async () => [],
       credentialsFor: async () => ({}), audit: async () => undefined,
     }));
-    await Promise.all(Array.from({ length: 16 }, () => service.onDecision(input)));
+    const callbacks = Array.from({ length: 16 }, (_, i) =>
+      mode === "mixed" && i % 2 === 0 ? { ...input, decision: "reject" as const } : input);
+    const results = await Promise.allSettled(callbacks.map((callback) => service.onDecision(callback)));
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    for (const result of results) {
+      if (result.status === "rejected") expect(result.reason).toEqual(new Error("Approval decision not recorded"));
+    }
+    const winner = callbacks[results.findIndex((r) => r.status === "fulfilled")]!;
+    if (winner.decision === "reject") {
+      expect(send).not.toHaveBeenCalled();
+      expect(await status()).toBe("rejected");
+      expect(channel.finalize).toHaveBeenCalledExactlyOnceWith(input.approvalId, "rejected");
+      return;
+    }
     expect(send).toHaveBeenCalledTimes(1);
     expect(await status()).toBe("sent");
     expect(channel.finalize).toHaveBeenCalledExactlyOnceWith(input.approvalId, "sent");
@@ -121,7 +136,7 @@ describe.skipIf(!bin)("isolated PostgreSQL approval transactions", () => {
     await expect(store.writes.enqueue(account, draft("another"))).rejects.toMatchObject({ code: "rate_limited" });
   });
   it("rejects expired decisions and returns expired deliveries for finalization", async () => {
-    const approvalId = "c".repeat(64);
+    const approvalId = "c".repeat(43);
     await pool.query(`INSERT INTO send_intents(approval_id,user_id,account_id,draft_id,content_hash,idempotency_key,pending_slot,created_at,expires_at)
       VALUES ($1,'u','a','d',repeat('a',64),repeat('b',64),1,now()-interval '599.8 seconds',now()+interval '0.2 seconds')`, [approvalId]);
     await pool.query(`INSERT INTO telegram_deliveries(approval_id,user_id,telegram_user_id,chat_id,message_id)
