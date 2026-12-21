@@ -173,7 +173,8 @@ bucket: treat the bucket with the same care as the mailbox.
 
 ### Known limitations
 
-- Gmail consent, refresh, pagination and message retrieval passed live. Gmail attachment downloads need a retest. Microsoft 365 live verification is pending.
+- On 21 December 2026, live Gmail checks passed for consent, search, forced token refresh, pagination,
+  message retrieval and repeat attachment downloads. Microsoft 365 live verification is pending.
 - Read-only: no drafts, no sending, no write scope is requested. Growing into P1 needs new consents.
 - One own mailbox per onboarding; no shared mailboxes through onboarding, IMAP has no read path.
 - Static bearer tokens (no OAuth 2.1 for MCP clients yet) and no token-management CLI.

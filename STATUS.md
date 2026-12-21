@@ -5,10 +5,8 @@ Updated 21 December 2026 (v0.1.0).
 **Early development.** The P0 read path is implemented end to end in code: own-mailbox OAuth onboarding and token
 refresh for Gmail and Microsoft 365, `search_messages`, `get_message` and `get_attachment`, wired into one server.
 Local verification passed with PostgreSQL, Valkey and an HTTPS S3-compatible bucket using synthetic mail.
-**Live Gmail verification is partial.** Before the fix, consent, refresh, pagination and message retrieval passed.
-Gmail rotated the attachment ID between reads. The metadata request succeeded, but MailBridge returned
-`not_found` locally before requesting the bytes. The stable part handle passed synthetic tests.
-A live download retest and Microsoft 365 live verification are pending.
+**The live Gmail read path passed on 21 December 2026**, including repeat attachment downloads.
+Microsoft 365 live verification, Gmail search edge cases and live reconnect and revocation checks remain open.
 No provider can create a draft or send a message. MailBridge is not ready for production.
 
 ## What works in the code
@@ -89,7 +87,7 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
 | Area | Current limitation | Next step |
 | --- | --- | --- |
 | Onboarding | The database and lock checks passed with simulated provider responses. Operators provision MCP tokens in SQL. | Verify browser consent, refresh, reconnect and revocation with each provider. |
-| Live verification | Gmail passed through message retrieval before the attachment fix. | Retest Gmail downloads and verify the full Microsoft 365 read path. |
+| Live verification | Gmail passed through repeat attachment downloads. | Verify the full Microsoft 365 read path and test reconnect and revocation live. |
 | Search and retrieval | Gmail search metadata is heuristic (see above). IMAP has no read path. Gmail shared mailboxes are not supported. | Confirm the heuristics live, then add IMAP and shared Gmail access. |
 | Attachments | Local HTTPS storage passed. Link expiry was observed. Automatic object expiry was not observed. | Verify lifecycle deletion and prefix-specific permissions on the intended storage service. |
 | Drafts | `create_draft` accepts attachments but omits them from the adapter input. | Pass attachments through or reject unsupported inputs explicitly before enabling drafts. |
@@ -98,11 +96,19 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
 
 ## Next milestone
 
-Retest a known Gmail attachment using the ID from a fresh `get_message`. For Microsoft 365, follow the
+For Microsoft 365, follow the
 [local onboarding guide](README.md#connect-a-mailbox-local-onboarding), renew access, page through results,
-open a message and retrieve a known attachment.
+open a message and retrieve a known attachment. Check Gmail date boundaries and search heuristics,
+then verify reconnect and revocation with live providers.
 
 ## Verification
+
+### Live Gmail verification
+
+On 21 December 2026, revision `070266c` passed OAuth consent in Chrome, mailbox search and a forced
+token refresh. Pagination returned a distinct second page of results. Repeated `get_message` calls
+returned the same MailBridge attachment handle even as Google changed its attachment IDs.
+Both `get_attachment` downloads matched the reported size and were identical byte for byte.
 
 ### Local service verification
 
@@ -124,7 +130,8 @@ PostgreSQL 17.4, Valkey 8.1.3 and SeaweedFS 4.58. Only the external mail and ide
 
 [CI passed on `2f2c319`](https://github.com/cirilm/mailbridge-mcp/actions/runs/50670908906).
 
-Locally, `npm run typecheck`, the full `npm test` suite (856 tests in 18 files) and `npm run build` pass. The
+Independent local checks on `070266c` passed `npm run typecheck`, `npm run build` and all 863 tests
+across 18 files with `npm test`. The
 [wiring tests](test/app-wiring.test.ts) start the real application on a loopback port and drive it with a real MCP
 client: authenticated OAuth start, launch and callback for Gmail and Microsoft 365, token refresh, a real tool call
 through the real adapters, attachment links through the real S3 storage factory over a fake transport, closed defaults
