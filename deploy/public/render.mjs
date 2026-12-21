@@ -23,9 +23,8 @@ function validate(input, host) {
   const url = new URL(issuer);
   if (url.hostname.length > 253 || url.hostname === host || url.hostname.endsWith('.localhost') ||
       (issuer !== url.origin && issuer !== url.href)) throw Error('Expected a canonical external issuer');
-  if (!Array.isArray(tenants) || !tenants.length ||
-      tenants.some(t => typeof t !== 'string' || !tenant.test(t) || excluded.includes(t.toLowerCase())) ||
-      new Set(tenants.map(t => t.toLowerCase())).size !== tenants.length) throw Error('Invalid tenants');
+  if (!Array.isArray(tenants) || tenants.length !== 1 || typeof tenants[0] !== 'string' ||
+      !tenant.test(tenants[0]) || excluded.includes(tenants[0].toLowerCase())) throw Error('Invalid tenant');
   for (const [key, max] of Object.entries(quotas)) {
     if (!Number.isInteger(input[key]) || input[key] < 1 || input[key] > max) throw Error('Invalid ' + key);
   }
@@ -35,7 +34,7 @@ function publicEnv(current, input) {
   const settings = {
     AUTH_MODE: 'public', SQL_BEARER_ENABLED: 'false', READ_ONLY_MODE: 'true', TRUSTED_PROXY_HOPS: '1',
     RESTRICT_M365_MAILBOX_TENANTS: 'true', SIGNUP_ENABLED: 'true', GOOGLE_ELIGIBILITY: 'all',
-    OIDC_PROVIDERS: 'google,microsoft', MICROSOFT_TENANTS: input.tenants.join(','), OIDC_ISSUER: input.issuer
+    OIDC_PROVIDERS: 'google,microsoft', MICROSOFT_TENANTS: input.tenants[0], OIDC_ISSUER: input.issuer
   };
   for (const key of Object.keys(quotas)) settings[key] = String(input[key]);
   const env = current.filter(e => !Object.hasOwn(settings, e.name));
@@ -69,7 +68,7 @@ function update(deployment, input) {
 
 const metadata = '/.well-known/oauth-protected-resource';
 const groups = {
-  mcp: { paths: ['/mcp'], average: 60, burst: 10, amount: 8, bytes: 262144 },
+  mcp: { paths: ['/mcp'], average: 60, burst: 10, amount: 8 },
   discovery: { paths: [metadata, metadata + '/mcp'], average: 30, burst: 5, amount: 4, bytes: 1024 },
   signup: { paths: ['/signup/start', '/signup/callback'], average: 10, burst: 3, amount: 2, bytes: 1024 },
   oauth: { paths: ['gmail', 'm365'].flatMap(provider =>
@@ -87,11 +86,13 @@ export function renderPublic(input) {
   for (const [group, { paths, average, burst, amount, bytes }] of Object.entries(groups)) {
     const name = namespace + '-public-' + group;
     const labels = { 'app.kubernetes.io/instance': namespace, 'app.kubernetes.io/component': 'public-' + group };
+    const sourceCriterion = { ipStrategy: {} };
     const limits = {
-      rate: { rateLimit: { average, burst, period: '1m' } },
-      concurrent: { inFlightReq: { amount } },
-      body: { buffering: { maxRequestBodyBytes: bytes } }
+      rate: { rateLimit: { average, burst, period: '1m', sourceCriterion } },
+      concurrent: { inFlightReq: { amount, sourceCriterion } }
     };
+    // Buffering also delays streaming responses. The app caps MCP request bodies.
+    if (bytes !== undefined) limits.body = { buffering: { maxRequestBodyBytes: bytes } };
     const chain = [];
     for (const [suffix, spec] of Object.entries(limits)) {
       const id = name + '-' + suffix;

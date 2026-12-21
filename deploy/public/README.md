@@ -9,8 +9,8 @@ No changes to shared Traefik, DNS, cert-manager, CRDs, RBAC or network policies.
 ## Before rendering
 
 - Verify the pinned release implements and enforces `READ_ONLY_MODE=true`,
-  `TRUSTED_PROXY_HOPS=1` and `RESTRICT_M365_MAILBOX_TENANTS=true`. The overlay test
-  accepts a pre-integration base that strips all three. Never deploy that base.
+  `TRUSTED_PROXY_HOPS=1` and `RESTRICT_M365_MAILBOX_TENANTS=true`. Run the overlay test
+  against the integrated release and verify the 256 KiB MCP request limit in the app.
   Confirm Telegram compatibility and drain pending write approvals before switching.
 - Configure a managed external issuer following the [identity contract](../../docs/self-hosting.md).
   Require verified Google or allowed organizational Microsoft sign-in, verified email
@@ -33,9 +33,10 @@ No changes to shared Traefik, DNS, cert-manager, CRDs, RBAC or network policies.
   app isolation to Traefik. Verify direct client source addresses from two networks,
   no trusted incoming forwarded headers, and exactly one sanitized proxy hop to
   the app. Ensure access logs and traces omit queries, headers, cookies, bodies
-  and redirect locations. Stop on any uncertainty. No forwarded depth override.
+  and redirect locations. Stop on any uncertainty. Both rate and concurrency limits group by remote address
+  with an empty IP strategy and no forwarded depth override.
   Edge limits are local to each controller instance. Check effective aggregate
-  load and timeout budgets, including buffering of MCP responses.
+  load and timeout budgets, including long-lived MCP streams.
 
 ## Render and review
 
@@ -47,7 +48,7 @@ All fields are required. No extra fields are accepted.
 | `base` | Exact previous private renderer input, including current app digest |
 | `newApp` | Different release digest, `sha256:` and 64 lowercase hex characters |
 | `issuer` | Exact HTTPS issuer on another lowercase DNS host, standard port, optional simple realm path |
-| `tenants` | Nonempty array of unique organizational tenant UUIDs |
+| `tenants` | Array containing exactly one organizational Microsoft tenant UUID |
 | `QUOTA_PER_MINUTE`, `PREAUTH_PER_MINUTE`, `SIGNUP_PER_MINUTE` | Positive integers capped at 60, 120 and 10 respectively for initial rollout |
 | `realClientIp`, `noTrustedForwardedHeaders`, `safeAccessLogs` | Boolean true only after verifying each prerequisite |
 
@@ -61,9 +62,11 @@ node deploy/public/render.mjs "$INPUT_JSON" additions > "$ADDITIONS_JSON"
 
 Check exit status and inspect both outputs. The JSON Patch tests Deployment name,
 namespace, app and migration names, old images and environment lists. It changes
-both images and the app environment only. The List contains 12 Middlewares and
-four Ingresses with 11 Exact paths. Rate, concurrency and body limits apply in that
-order. MCP requests are capped at 256 KiB. Check client compatibility.
+both images and the app environment only. The List contains 11 Middlewares and
+four Ingresses with 11 Exact paths. Rate and concurrency limits apply first.
+Discovery, signup and OAuth also buffer requests to enforce body limits. Leave
+`/mcp` unbuffered for server-sent events (SSE). Verify streaming through the proxy
+and confirm the app rejects MCP requests over 256 KiB before expanding access.
 
 ## Operator sequence after separate rollout approval
 

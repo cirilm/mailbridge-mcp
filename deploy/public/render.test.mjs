@@ -75,19 +75,14 @@ test('public config contract with synthetic client credentials', () => {
   const values = Object.fromEntries(env.map(e => [e.name, e.value ?? synthetic[e.name] ?? 'synthetic']));
   assert.equal(Object.keys(values).length, env.length);
   const config = loadConfig(values);
-  const pending = { READ_ONLY_MODE: 'true', TRUSTED_PROXY_HOPS: '1', RESTRICT_M365_MAILBOX_TENANTS: 'true' };
   const required = {
+    READ_ONLY_MODE: 'true', TRUSTED_PROXY_HOPS: '1', RESTRICT_M365_MAILBOX_TENANTS: 'true',
     AUTH_MODE: 'public', SQL_BEARER_ENABLED: 'false', SIGNUP_ENABLED: 'true', GOOGLE_ELIGIBILITY: 'all',
     OIDC_PROVIDERS: 'google,microsoft', OIDC_ISSUER: input.issuer, MICROSOFT_TENANTS: input.tenants.join(','),
     QUOTA_PER_MINUTE: '30', PREAUTH_PER_MINUTE: '90', SIGNUP_PER_MINUTE: '5'
   };
-  for (const [k, v] of Object.entries({ ...required, ...pending })) assert.equal(values[k], v);
-  // The private base predates all three guards. Once integrated require the complete set.
-  const integrated = Object.keys(pending).some(k => k in config);
-  for (const [k, v] of Object.entries(values)) {
-    if (!integrated && Object.hasOwn(pending, k)) continue;
-    assert.equal(String(config[k]), v, k);
-  }
+  for (const [k, v] of Object.entries(required)) assert.equal(values[k], v, k);
+  for (const [k, v] of Object.entries(values)) assert.equal(config[k], k === 'PORT' ? Number(v) : v, k);
 });
 
 test('four exact route groups with isolated rate, concurrency and body limits', () => {
@@ -99,8 +94,15 @@ test('four exact route groups with isolated rate, concurrency and body limits', 
       '/oauth/m365/start', '/oauth/m365/launch', '/oauth/m365/callback']
   };
   const { items } = additions;
-  assert.equal(items.length, 16);
-  assert.equal(new Set(items.map(i => i.metadata.name)).size, 16);
+  const limits = {
+    mcp: [60, 10, 8],
+    discovery: [30, 5, 4, 1024],
+    signup: [10, 3, 2, 1024],
+    oauth: [20, 6, 4, 4096]
+  };
+  assert.equal(items.length, 15);
+  assert.equal(items.filter(i => i.kind === 'Middleware').length, 11);
+  assert.equal(new Set(items.map(i => i.metadata.name)).size, 15);
   for (const i of items) assert.equal(i.metadata.namespace, 'mailbridge-mcp');
   const webhook = baseline.items.find(i => i.kind === 'Ingress');
   for (const [group, paths] of Object.entries(groups)) {
@@ -109,7 +111,9 @@ test('four exact route groups with isolated rate, concurrency and body limits', 
     const expected = structuredClone(webhook.spec);
     expected.rules[0].http.paths = paths.map(path => ({ ...webhook.spec.rules[0].http.paths[0], path }));
     assert.deepEqual(ingress.spec, expected);
-    const chain = ['rate', 'concurrent', 'body'].map(s => name + '-' + s);
+    const [average, burst, amount, maxRequestBodyBytes] = limits[group];
+    const chain = [name + '-rate', name + '-concurrent'];
+    if (group !== 'mcp') chain.push(name + '-body');
     assert.deepEqual(ingress.metadata.annotations, {
       'traefik.ingress.kubernetes.io/router.tls': 'true',
       'traefik.ingress.kubernetes.io/router.entrypoints': input.base.entrypoint,
@@ -117,10 +121,11 @@ test('four exact route groups with isolated rate, concurrency and body limits', 
     });
     const [rate, concurrent, body] = chain.map(n => items.find(i =>
       i.kind === 'Middleware' && i.apiVersion === 'traefik.io/v1alpha1' && i.metadata.name === n).spec);
-    assert.deepEqual(Object.keys(rate.rateLimit).sort(), ['average', 'burst', 'period']);
-    assert.equal(rate.rateLimit.period, '1m');
-    assert.ok(rate.rateLimit.average > 0 && rate.rateLimit.burst > 0);
-    assert.ok(concurrent.inFlightReq.amount > 0 && body.buffering.maxRequestBodyBytes > 0);
+    const sourceCriterion = { ipStrategy: {} };
+    assert.deepEqual(rate, { rateLimit: { average, burst, period: '1m', sourceCriterion } });
+    assert.deepEqual(concurrent, { inFlightReq: { amount, sourceCriterion } });
+    if (group === 'mcp') assert.ok(!items.some(i => i.metadata.name === name + '-body'));
+    else assert.deepEqual(body, { buffering: { maxRequestBodyBytes } });
   }
 });
 
@@ -135,6 +140,7 @@ test('reject unsafe or ambiguous inputs', () => {
   for (const issuer of ['http://id.test', 'https://mailbridge.outlog.eu/realm', 'https://MAILBRIDGE.outlog.eu.',
     'https://id.test@issuer.test', 'https://id.test?x', 'https://id.test/#x', 'https://id.test/../realm',
     'https://localhost', 'https://127.0.0.1', 'https://id.test\\foo', 'https://id.test:443']) reject({ issuer });
+  reject({ tenants: [...input.tenants, 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'] });
   for (const tenants of [[], ['common'], [input.tenants[0], input.tenants[0].toUpperCase()],
     ['00000000-0000-0000-0000-000000000000'], ['9188040D-6C67-4C5B-B112-36A304B66DAD']]) reject({ tenants });
   for (const [k, max] of Object.entries({ QUOTA_PER_MINUTE: 60, PREAUTH_PER_MINUTE: 120, SIGNUP_PER_MINUTE: 10 }))
