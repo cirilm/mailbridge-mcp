@@ -21,6 +21,8 @@ import type { MailAdapter, Provider } from "./adapters/types.js";
 import { createS3AttachmentStorage } from "./attachments/s3.js";
 import { resolveLinkConfig, type AttachmentLinkConfig, type AttachmentStorage } from "./attachments/storage.js";
 import { attachmentLinkSettings, type Config, type S3LinkSettings } from "./config.js";
+import type { ApprovalChannel, ApprovalDecisionSink } from "./telegram/approval.js";
+import { ApprovalService } from "./tools/write.js";
 import type { Store } from "./db/store.js";
 import { createOAuthService } from "./oauth/service.js";
 import type { RedisLike } from "./oauth/types.js";
@@ -31,6 +33,7 @@ import type { AttachmentToolOptions } from "./tools/attachment.js";
 /** The database operations the application uses. `Store` in production, a fake in tests. */
 export type AppStore = Pick<
   Store,
+  | "writes"
   | "userForToken"
   | "listAccounts"
   | "getAccount"
@@ -64,6 +67,7 @@ export type AppConfig = Pick<
 >;
 
 export interface AppDeps {
+  approvalChannel?: ApprovalChannel;
   config: AppConfig;
   store: AppStore;
   redis: RedisLike;
@@ -74,12 +78,13 @@ export interface AppDeps {
   /** Replaces the adapters entirely (unit tests of the wiring). Default: Gmail, Graph and IMAP adapters over `fetchImpl`. */
   adapterFor?: ToolDeps["adapterFor"];
   /** Tool settings other than the link storage, which only the configuration can enable. */
-  tools?: Omit<ToolDeps, "adapterFor" | "attachments"> & { attachments?: Omit<AttachmentToolOptions, "link"> };
+  tools?: Omit<ToolDeps, "adapterFor" | "attachments" | "writes" | "approvalChannel"> & { attachments?: Omit<AttachmentToolOptions, "link"> };
   /** Builds the link storage from validated, explicit settings. Default: the S3 storage factory. Tests inject a fake transport. */
   createStorage?: (settings: S3LinkSettings) => AttachmentStorage;
 }
 
 export interface MailbridgeApp {
+  decisionSink?: ApprovalDecisionSink;
   /** Not listening yet: call `listen`. */
   server: Server;
   /** True when attachment download links were explicitly enabled. */
@@ -140,6 +145,8 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
   const adapterFor = deps.adapterFor ?? adaptersOver(deps.fetchImpl);
   const toolDeps: ToolDeps = {
     ...deps.tools,
+    writes: deps.store.writes,
+    approvalChannel: deps.approvalChannel,
     adapterFor,
     ...(link === undefined && deps.tools?.attachments === undefined
       ? {}
@@ -220,5 +227,24 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     res.writeHead(404).end();
   });
 
-  return { server, attachmentLinks: link !== undefined };
+  if (!deps.approvalChannel) return { server, attachmentLinks: link !== undefined };
+  const decisionSink = new ApprovalService(deps.store.writes, deps.approvalChannel, adapterFor, contextFor);
+  let busy = false;
+  const recover = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      await decisionSink.recover();
+    } catch {
+      deps.log.warn({}, "approval recovery failed");
+    } finally {
+      busy = false;
+    }
+  };
+  server.once("listening", () => {
+    void recover();
+    const timer = setInterval(recover, 60_000).unref();
+    server.once("close", () => clearInterval(timer));
+  });
+  return { server, decisionSink, attachmentLinks: link !== undefined };
 }

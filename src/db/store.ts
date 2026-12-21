@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import pg from "pg";
+import { WriteStore } from "./writes.js";
 import type { Account, WriteCapability } from "../adapters/types.js";
 
 /** An account row found (and locked) while connecting a mailbox. */
@@ -26,7 +27,10 @@ export type ConnectOutcome = { kind: "rejected" } | { kind: "connected"; account
 
 /** All queries are scoped by user_id. Never add a lookup by account_id alone. */
 export class Store {
-  constructor(private readonly pool: pg.Pool) {}
+  readonly writes: WriteStore;
+  constructor(private readonly pool: pg.Pool) {
+    this.writes = new WriteStore(pool);
+  }
 
   static connect(url: string): Store {
     return new Store(new pg.Pool({ connectionString: url, max: 10 }));
@@ -174,7 +178,7 @@ export class Store {
   }
 }
 
-function toAccount(row: Record<string, unknown>): Account {
+export function toAccount(row: Record<string, unknown>): Account {
   return {
     grantedCapabilities: Array.isArray(row.granted_capabilities)
       ? row.granted_capabilities.filter((v): v is WriteCapability => v === "draft" || v === "send")
