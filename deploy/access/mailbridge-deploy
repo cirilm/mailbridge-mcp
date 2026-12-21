@@ -57,7 +57,7 @@ def read_bundle():
 
 def kube(*args, data=b''):
     command = [str(KUBECTL), '--kubeconfig', str(ROOT / 'kubeconfig'),
-               '--context', 'mailbridge-production', '-n', 'outlog', '--request-timeout=20s', *args]
+               '--context', 'mailbridge-production', '-n', INSTANCE, '--request-timeout=20s', *args]
     return subprocess.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           check=True, timeout=60, close_fds=True).stdout.decode()
 
@@ -68,7 +68,7 @@ def inventory(lines):
         item = json.loads(line)
         require(item['kind'] in RESOURCES)
         meta = item['metadata']
-        require(meta['namespace'] == 'outlog' and meta['labels'][LABEL] == INSTANCE)
+        require(meta['namespace'] == INSTANCE and meta['labels'][LABEL] == INSTANCE)
         result.add((item['kind'], meta['name']))
     require(len(result) == len(lines))
     return result
@@ -92,7 +92,7 @@ def query(kind, names, check_host):
         template += 'ok'
     template += '{{else}}blocked{{end}}{{"\\n"}}{{end}}'
     if kind == 'Ingress' and check_host:
-        conflict = '{{if or (not .) (eq . "mailbridge.outlog.eu" "*.outlog.eu")}}conflict{{"\\n"}}{{end}}'
+        conflict = '{{if or (not .) (eq . "mailbridge.outlog.eu") (eq . "*.outlog.eu")}}conflict{{"\\n"}}{{end}}'
         template += ('{{if .spec.defaultBackend}}conflict{{"\\n"}}{{end}}'
                      '{{range .spec.rules}}{{with .host}}' + conflict +
                      '{{else}}conflict{{"\\n"}}{{end}}{{end}}'

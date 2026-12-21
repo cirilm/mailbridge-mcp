@@ -19,7 +19,7 @@ node deploy/access/split.mjs "$OUTPUT_JSON" "$NEW_DIRECTORY"
 The tests use disposable local copies and a fake kubectl. The contract test requires
 the release's sibling `deploy/render.mjs` and fails if absent. The synthetic fixture freezes all 15
 objects, including order, labels, commands, selectors, security contexts and references.
-Only the documented image digests, pull flag, peer labels, storage inputs and entrypoint
+Only the documented image digests, pull flag, peer labels and entrypoint
 can vary. Never deploy the synthetic fixture. Review fixture changes independently.
 Discard incomplete output on error. Each JSONL line is the exact stdin of one create.
 
@@ -33,16 +33,18 @@ the offline validator. Never run checkout code as root or accept caller uploads.
 ## Administrator installation checklist
 
 1. Confirm the production API endpoint, CA, context `mailbridge-production` and
-   shared namespace `outlog`. Provision a dedicated short-lived identity with only
+   dedicated namespace `mailbridge-mcp`. Provision a dedicated short-lived identity with only
    namespaced **list and create** on core services, persistentvolumeclaims and
    configmaps, apps deployments, batch cronjobs, and networking.k8s.io networkpolicies
    and ingresses. Allow standard API discovery and schema access only as required.
    No Secrets, RBAC, Pods, logs, exec, impersonation, updates, deletes or other
    grants. Check effective inherited rights. Never give the caller this identity.
    Kubernetes RBAC cannot constrain create by name or enforce list filters.
-   Workload creation could indirectly read unrelated credentials or affect neighbors.
-   Require effective admission restrictions for this identity enforcing the approved
-   names, references, selectors, workload specs and host. Stop if isolation is uncertain.
+   Workload creation can indirectly access namespace Secrets. Enforce restricted
+   Pod Security Admission, exclude unrelated workloads and Secrets, and verify
+   the separately provisioned default-deny policies and Traefik HTTP-01 solver
+   exception described in the [renderer checklist](../README.md#provision-separately).
+   Stop if isolation is uncertain.
 2. Obtain a compatible standalone kubectl binary for the server architecture
    from a trusted release source. Verify its provenance and SHA-256 against an
    independently authenticated release digest. Keep the verified regular file in
@@ -90,11 +92,15 @@ Before **each** stage an administrator must recheck the full release gates in th
 renderer README, current state, prior object identities and drift, and neighbor
 health. Freeze competing changes. Automated checks cover fixed names and instance
 labels in the seven kinds, prior receipts and Deployment readiness. The host check
-examines outlog Ingress rules and TLS hosts including the matching wildcard.
-Independently verify all namespaces and route types, DNS, issuer, certificate and
+examines only `mailbridge-mcp` Ingress rules, default backends and TLS hosts,
+including `mailbridge.outlog.eu` and `*.outlog.eu`. Have the administrator manually
+check for collisions across namespaces and route types before each stage.
+Verify DNS, issuer, certificate and
 TLS Secret ownership or absence, wildcard/default routing, admission mutations,
 service accounts, Pod selectors, additive policies, CNI enforcement, capacity,
-encrypted independent fresh storage, backup retention and all project Secrets.
+fresh encrypted same-disk storage, automatic unlock and Mac key escrow, backup
+retention and all project Secrets. Confirm both PVCs match the fixed PV names,
+classes and capacities in the renderer checklist.
 Never alter another project to clear a conflict.
 
 - **bootstrap** creates four policies, two claims, bootstrap SQL ConfigMap and the

@@ -7,7 +7,7 @@
       "kind": "NetworkPolicy",
       "metadata": {
         "name": "mailbridge-mcp-postgres",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "postgres"
@@ -60,7 +60,7 @@
       "kind": "NetworkPolicy",
       "metadata": {
         "name": "mailbridge-mcp-valkey",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "valkey"
@@ -105,7 +105,7 @@
       "kind": "NetworkPolicy",
       "metadata": {
         "name": "mailbridge-mcp-backup",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "backup"
@@ -176,7 +176,7 @@
       "kind": "NetworkPolicy",
       "metadata": {
         "name": "mailbridge-mcp-app",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "app"
@@ -314,7 +314,7 @@
       "kind": "PersistentVolumeClaim",
       "metadata": {
         "name": "mailbridge-mcp-data",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "data"
@@ -324,7 +324,8 @@
         "accessModes": [
           "ReadWriteOnce"
         ],
-        "storageClassName": "test-data",
+        "volumeName": "mailbridge-mcp-data",
+        "storageClassName": "mailbridge-mcp-data",
         "resources": {
           "requests": {
             "storage": "1Gi"
@@ -337,7 +338,7 @@
       "kind": "PersistentVolumeClaim",
       "metadata": {
         "name": "mailbridge-mcp-backup",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "backup"
@@ -347,10 +348,11 @@
         "accessModes": [
           "ReadWriteOnce"
         ],
-        "storageClassName": "test-backup",
+        "volumeName": "mailbridge-mcp-backup",
+        "storageClassName": "mailbridge-mcp-backup",
         "resources": {
           "requests": {
-            "storage": "2Gi"
+            "storage": "9Gi"
           }
         }
       }
@@ -359,7 +361,7 @@
       "apiVersion": "v1",
       "kind": "ConfigMap",
       "metadata": {
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "name": "mailbridge-mcp-bootstrap",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
@@ -375,7 +377,7 @@
       "kind": "Service",
       "metadata": {
         "name": "mailbridge-mcp-postgres",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "postgres"
@@ -399,7 +401,7 @@
       "kind": "Deployment",
       "metadata": {
         "name": "mailbridge-mcp-postgres",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "postgres"
@@ -465,7 +467,11 @@
                   "-c",
                   "log_min_error_statement=panic",
                   "-c",
-                  "log_parameter_max_length_on_error=0"
+                  "log_parameter_max_length_on_error=0",
+                  "-c",
+                  "max_wal_size=256MB",
+                  "-c",
+                  "min_wal_size=64MB"
                 ],
                 "env": [
                   {
@@ -602,7 +608,7 @@
       "kind": "CronJob",
       "metadata": {
         "name": "mailbridge-mcp-backup",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "backup"
@@ -664,7 +670,7 @@
                     "command": [
                       "sh",
                       "-ec",
-                      "set -eu\nexec 2>/dev/null\numask 077\ncd /backup\narchive=\"mailbridge-$(date -u +%Y%m%dT%H%M%SZ).dump\"\ntrap 'rm -f .partial' EXIT\npg_dump -Fc -f .partial\npg_restore --file=/dev/null .partial\nmv .partial \"$archive\"\n# Keep the latest 14 successful dumps, even after long outages.\nset -- mailbridge-????????T??????Z.dump\nwhile [ \"$#\" -gt 14 ]; do\n  rm -- \"$1\"\n  shift\ndone"
+                      "set -eu\nexec 2>/dev/null\numask 077\ncd /backup\narchive=\"mailbridge-$(date -u +%Y%m%dT%H%M%SZ).dump\"\ntrap 'rm -f .partial' EXIT\npg_dump -Fc -f .partial\npg_restore --file=/dev/null .partial\nmv .partial \"$archive\"\n# Keep the latest 7 successful dumps, even after long outages.\nset -- mailbridge-????????T??????Z.dump\nwhile [ \"$#\" -gt 7 ]; do\n  rm -- \"$1\"\n  shift\ndone"
                     ],
                     "env": [
                       {
@@ -733,7 +739,7 @@
       "kind": "Service",
       "metadata": {
         "name": "mailbridge-mcp-valkey",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "valkey"
@@ -757,7 +763,7 @@
       "kind": "Deployment",
       "metadata": {
         "name": "mailbridge-mcp-valkey",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "valkey"
@@ -919,7 +925,7 @@
       "kind": "Service",
       "metadata": {
         "name": "mailbridge-mcp-app",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "app"
@@ -943,7 +949,7 @@
       "kind": "Deployment",
       "metadata": {
         "name": "mailbridge-mcp-app",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "app"
@@ -1193,7 +1199,7 @@
       "kind": "Ingress",
       "metadata": {
         "name": "mailbridge-mcp-webhook",
-        "namespace": "outlog",
+        "namespace": "mailbridge-mcp",
         "labels": {
           "app.kubernetes.io/instance": "mailbridge-mcp",
           "app.kubernetes.io/component": "webhook"

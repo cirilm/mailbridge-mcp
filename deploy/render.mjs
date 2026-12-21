@@ -20,9 +20,7 @@ function validate(input) {
         (parts.length === 2 && parts[0].length <= 253 && domain.test(parts[0])));
   }
   const digest = /^sha256:[a-f0-9]{64}$/;
-  const size = /^[1-9][0-9]{0,4}Gi$/;
-  const fields = { entrypoint: new RegExp('^' + part + '$'), app: digest, postgres: digest, valkey: digest,
-    dataClass: domain, backupClass: domain, dataSize: size, backupSize: size };
+  const fields = { entrypoint: new RegExp('^' + part + '$'), app: digest, postgres: digest, valkey: digest };
   for (const [key, pattern] of Object.entries(fields)) {
     const v = input[key];
     if (typeof v !== 'string' || v.length > 253 || !pattern.test(v)) throw Error('Invalid ' + key);
@@ -73,9 +71,9 @@ trap 'rm -f .partial' EXIT
 pg_dump -Fc -f .partial
 pg_restore --file=/dev/null .partial
 mv .partial "$archive"
-# Keep the latest 14 successful dumps, even after long outages.
+# Keep the latest 7 successful dumps, even after long outages.
 set -- mailbridge-????????T??????Z.dump
-while [ "$#" -gt 14 ]; do
+while [ "$#" -gt 7 ]; do
   rm -- "$1"
   shift
 done`;
@@ -84,7 +82,7 @@ export function render(input) {
   validate(input);
   const items = [];
   function add(apiVersion, kind, role, spec, annotations) {
-    items.push({ apiVersion, kind, metadata: { name: name(role), namespace: 'outlog',
+    items.push({ apiVersion, kind, metadata: { name: name(role), namespace: 'mailbridge-mcp',
       labels: labels(role), ...(annotations && { annotations }) }, spec });
   }
   function deploy(role, port, template) {
@@ -115,22 +113,22 @@ export function render(input) {
     ] }}], ports: [tcp(443)] }
   ]);
 
-  for (const role of ['data', 'backup']) {
+  for (const [role, storage] of [['data', '1Gi'], ['backup', '9Gi']]) {
     add('v1', 'PersistentVolumeClaim', role, { accessModes: ['ReadWriteOnce'],
-      storageClassName: input[role + 'Class'], resources: { requests: { storage: input[role + 'Size'] } } });
+      volumeName: name(role), storageClassName: name(role), resources: { requests: { storage } } });
   }
   const pg = 'docker.io/library/postgres@' + input.postgres;
   const password = secret('MAILBRIDGE_PASSWORD', 'postgres');
   // Executed by the official entrypoint only on an empty data directory.
   items.push({ apiVersion: 'v1', kind: 'ConfigMap',
-    metadata: { namespace: 'outlog', name: name('bootstrap'), labels: labels('postgres') },
+    metadata: { namespace: 'mailbridge-mcp', name: name('bootstrap'), labels: labels('postgres') },
     data: { 'bootstrap.sql': String.raw`\getenv pass MAILBRIDGE_PASSWORD
 CREATE ROLE mailbridge LOGIN PASSWORD :'pass';
 ALTER DATABASE mailbridge OWNER TO mailbridge;
 ` } });
   deploy('postgres', 5432, pod('postgres', 999, container('postgres', pg, '768Mi', {
     args: ['postgres', '-c', 'log_statement=none', '-c', 'log_min_error_statement=panic',
-      '-c', 'log_parameter_max_length_on_error=0'],
+      '-c', 'log_parameter_max_length_on_error=0', '-c', 'max_wal_size=256MB', '-c', 'min_wal_size=64MB'],
     env: [env('POSTGRES_DB', 'mailbridge'), env('PGDATA', '/var/lib/postgresql/data/pgdata'),
       secret('POSTGRES_PASSWORD', 'postgres'), password],
     volumeMounts: [mount('data', '/var/lib/postgresql/data'), mount('socket', '/var/run/postgresql'),

@@ -1,6 +1,6 @@
 # Mailbridge production deployment
 
-This renders a namespaced Kubernetes List for `outlog`. The only public application route is
+This renders a namespaced Kubernetes List for the dedicated namespace `mailbridge-mcp`. The only public application route is
 `https://mailbridge.outlog.eu/telegram/webhook`. MCP, health, signup and OAuth callbacks
 are inaccessible publicly. Mailbox onboarding is unavailable until a separate access path is approved.
 Private mode retains SQL bearer authentication. No other client is granted ingress.
@@ -13,8 +13,6 @@ Use Node 22+ (install locked dev dependencies for tests) and a JSON object outsi
 | JSON field | Required value |
 | --- | --- |
 | `app`, `postgres`, `valkey` | Each a `sha256:` digest with 64 lowercase hex characters for ghcr.io/cirilm/mailbridge-mcp, docker.io/library/postgres (17 Bookworm), docker.io/valkey/valkey (8 Debian), respectively |
-| `dataClass`, `backupClass` | Verified encrypted RWO storage class names supporting fsGroup and independent volumes |
-| `dataSize`, `backupSize` | Positive whole Gi quantities such as `20Gi`. Allow for growth and at least 15 full archives |
 | `entrypoint` | Verified Traefik HTTPS entrypoint name |
 | `traefik`, `dns` | Each an object with string fields `namespace`, `key`, `value` matching only the respective controller or resolver pods by one label |
 | `privateRegistry` | Boolean, true requires the registry Secret below |
@@ -29,7 +27,33 @@ Syntax checks cannot verify image contents, admission, actual storage or peer id
 
 ## Provision separately
 
-Use the approved secret manager to supply these project-only Secrets in outlog.
+Before bootstrap, have the administrator provision the dedicated `mailbridge-mcp`
+namespace with Pod Security Admission enforcing `restricted`. Keep unrelated workloads
+and Secrets out. Pre-provision namespace-wide default deny for ingress and egress
+and a narrow ingress exception from Traefik to the cert-manager HTTP-01 solver pods
+on their challenge port. Verify solver compatibility with restricted admission and
+test issuance and renewal. These baseline policies are separate from the four
+rendered policies. Avoid the release instance label on baseline objects.
+
+Provision two fresh encrypted local volumes on the same disk. Each static PV must
+support ReadWriteOnce and fsGroup, match the exact usable capacity below and be
+reserved for the identically named claim in `mailbridge-mcp`. Verify node affinity,
+mount ownership and binding. Both PVC `volumeName` and `storageClassName` equal
+the PV name. No storage overrides are accepted.
+
+| PV and claim | Capacity | Purpose |
+| --- | --- | --- |
+| `mailbridge-mcp-data` | 1Gi | PostgreSQL 17 |
+| `mailbridge-mcp-backup` | 9Gi | Logical backups |
+
+Use separate protected local keys for automatic unlock, with recovery copies
+escrowed securely on the Mac. Verify recovery and ensure mounts fail closed if
+unlock fails. Local keys leave a compromised node able to read both volumes.
+PostgreSQL uses `max_wal_size=256MB` and `min_wal_size=64MB`. These are soft
+WAL management settings. WAL can exceed 256MB. Monitor free space, WAL growth
+and checkpoint frequency, and stop for capacity review before exhaustion.
+
+Use the approved secret manager to supply these project-only Secrets in `mailbridge-mcp`.
 Never pass credentials through argv, shell history, manifests, traces, tickets or logs.
 
 - `mailbridge-mcp-postgres` holds independent random `POSTGRES_PASSWORD` (admin) and
@@ -63,8 +87,9 @@ Never pass credentials through argv, shell history, manifests, traces, tickets o
    `traefik` and TLS entrypoint. Compare memory requests (128Mi for the app, 64Mi for
    each other container) against measured startup
    and steady-state usage, including concurrent backups. Stop for sizing review if
-   requests understate demand or limits leave insufficient headroom. Check for conflicting
-   routes, injected sidecars, additive network policies and other pods matching selectors.
+   requests understate demand or limits leave insufficient headroom. Manually check for conflicting routes across
+   namespaces and route types, including wildcard hosts and default routes.
+   Check for injected sidecars, additive network policies and other pods matching selectors.
    Confirm CNI enforcement including Service translation, DNS, probes and source labels.
    HTTPS egress allows public IPv4 TCP 443 beyond Telegram. Verify excluded ranges
    cover internal networks. Require trusted or encrypted pod transport for DB and cache.
@@ -104,10 +129,11 @@ Never pass credentials through argv, shell history, manifests, traces, tickets o
 ## Recovery
 
 At 02:23 UTC daily a non-overlapping job dumps only mailbridge to its own PVC,
-reads the archive with pg_restore and atomically publishes it. The job keeps 14 successful
-archives. Alert on job failure, capacity pressure or no success in 26 hours. Confirm
-retention approval and an independent encrypted recovery copy before production.
-A PVC alone does not cover cluster loss. Rehearse restores regularly.
+reads the archive with pg_restore and atomically publishes it. The job keeps seven successful
+archives. Reserve space for the next full dump before pruning. Measure actual archive
+sizes and filesystem overhead. Alert on job failure, capacity pressure or no success
+in 26 hours. The accepted same-disk layout can lose both data and backups in one
+failure. An independent encrypted off-node copy is recommended. Rehearse restores regularly.
 
 Suspend scheduling, wait for active jobs and stop app writes. Preserve original volumes.
 Use a separately approved isolated PostgreSQL 17 recovery instance with the same owner

@@ -21,7 +21,13 @@ test('synthetic inventory and rejected changes', () => {
     items => items[0].kind = 'Secret', items => items[0].apiVersion = 'v1',
     items => items[0].metadata.namespace = 'other', items => items[0].metadata.name += '-x',
     items => items[0].metadata.labels = {}, items => items[0].spec.podSelector = {},
-    items => items[4].spec.volumeName = 'existing',
+    ...[4, 5].flatMap(index => [
+      items => items[index].spec.volumeName = 'existing',
+      items => delete items[index].spec.volumeName,
+      items => items[index].spec.storageClassName = 'other',
+      items => items[index].spec.resources.requests.storage = '2Gi',
+      items => items[index].spec.accessModes = ['ReadWriteMany']
+    ]),
     items => items.at(-1).spec.rules[0].host = 'other',
     items => items.at(-1).spec.tls[0].secretName = 'other',
     items => items.at(-2).spec.template.spec.hostNetwork = true,
@@ -44,7 +50,6 @@ test('renderer contract', async () => {
   for (const privateRegistry of [true, false]) {
     const list = render({
       privateRegistry, app: digest('a'), postgres: digest('b'), valkey: digest('c'),
-      dataClass: 'fast', backupClass: 'encrypted', dataSize: '50Gi', backupSize: '200Gi',
       entrypoint: 'websecure', dns: { namespace: 'system', key: 'test.io/app', value: 'resolver' },
       traefik: { namespace: 'edge', key: 'component', value: 'proxy' }
     });
@@ -67,7 +72,9 @@ if 'get' in args:
     if mode == 'interrupt': os.kill(os.getppid(), signal.SIGINT)
     if mode == 'default' and '{{if .spec.defaultBackend}}conflict' in args[-1]:
         print('conflict')
-    if mode == 'host' and 'ingresses.networking.k8s.io' in args:
+    if mode == 'host' and '(eq . "mailbridge.outlog.eu")' in args[-1]:
+        print('conflict')
+    if mode == 'wildcard' and '(eq . "*.outlog.eu")' in args[-1]:
         print('conflict')
     if mode == 'name' and '--field-selector' in args:
         print('mailbridge-mcp-app blocked')
@@ -205,7 +212,7 @@ test('unready prerequisite blocks app creation', t => {
 
 test('collisions, rejected dry run and partial creation stop and burn permits', t => {
   const { path, run, put, authorize, calls } = setup(t);
-  for (const mode of ['host', 'default', 'name', 'instance', 'dry', 'fail']) {
+  for (const mode of ['host', 'wildcard', 'default', 'name', 'instance', 'dry', 'fail']) {
     put('mode', mode);
     authorize('bootstrap');
     run('create bootstrap');
@@ -235,7 +242,7 @@ test('isolated environment, fixed scope, dry run before exact creates, ordered s
     assert.equal(env.PATH, '/usr/bin:/bin');
     for (const key of ['INJECT', 'KUBECONFIG', 'PYTHONPATH']) assert.ok(!(key in env));
     assert.deepEqual(argv.slice(0, 7), ['--kubeconfig', path('kubeconfig'), '--context',
-      'mailbridge-production', '-n', 'outlog', '--request-timeout=20s']);
+      'mailbridge-production', '-n', 'mailbridge-mcp', '--request-timeout=20s']);
     if (argv[7] === 'get') {
       assert.match(argv[8], /^(networkpolicies.networking.k8s.io|persistentvolumeclaims|configmaps|services|deployments.apps|cronjobs.batch|ingresses.networking.k8s.io)$/);
       assert.match(argv.at(-1), /^go-template=/);

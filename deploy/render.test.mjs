@@ -10,7 +10,6 @@ import { render } from './render.mjs';
 const digest = c => 'sha256:' + c.repeat(64);
 const input = {
   entrypoint: 'tls-test', app: digest('a'), postgres: digest('b'), valkey: digest('c'),
-  dataClass: 'test.data', backupClass: 'test.backup', dataSize: '4Gi', backupSize: '60Gi',
   traefik: { namespace: 'edge-test', key: 'example.org/name', value: 'router' },
   dns: { namespace: 'dns-test', key: 'app', value: 'resolver' }, privateRegistry: true
 };
@@ -22,7 +21,7 @@ const cron = get('CronJob', 'backup');
 test('reject incomplete, ambiguous or unsafe inputs', () => {
   for (const key of Object.keys(input)) assert.throws(() => render({ ...input, [key]: undefined }));
   for (const patch of [{ app: 'latest' }, { postgres: 'other@' + input.postgres }, { valkey: digest('G') },
-    { dataSize: '0Gi' }, { backupClass: '' }, { dataClass: 'default..bad' }, { extra: true }, { entrypoint: 'a,b' },
+    { dataSize: '1Gi' }, { backupSize: '9Gi' }, { backupClass: 'backup' }, { dataClass: 'data' }, { extra: true }, { entrypoint: 'a,b' },
     { privateRegistry: 'false' }, { traefik: {} }, { dns: { ...input.dns, key: 'a/b/c' } },
     { traefik: { ...input.traefik, namespace: '*' } }]) assert.throws(() => render({ ...input, ...patch }));
   assert.ok(!JSON.stringify(render({ ...input, privateRegistry: false })).includes('imagePullSecrets'));
@@ -32,7 +31,7 @@ test('project scope, matching selectors and restricted pod settings', () => {
   assert.equal(items.length, 15);
   for (const {kind, metadata, spec} of items) {
     assert.ok(['Service','Deployment','NetworkPolicy','CronJob','Ingress','PersistentVolumeClaim','ConfigMap'].includes(kind));
-    assert.equal(metadata.namespace, 'outlog');
+    assert.equal(metadata.namespace, 'mailbridge-mcp');
     assert.match(metadata.name, /^mailbridge-mcp-/);
     if (kind === 'Service') assert.equal(spec.type, 'ClusterIP');
     if (!['Deployment', 'CronJob'].includes(kind)) continue;
@@ -118,6 +117,18 @@ test('compiled migration, private runtime and credential separation', () => {
   assert.equal(get('Deployment','postgres').template.spec.volumes[0].persistentVolumeClaim.claimName,'mailbridge-mcp-data');
 });
 
+test('fixed storage bindings and PostgreSQL WAL settings', () => {
+  for (const [role, storage] of [['data', '1Gi'], ['backup', '9Gi']]) {
+    const name = 'mailbridge-mcp-' + role;
+    assert.deepEqual(get('PersistentVolumeClaim', role), {
+      accessModes: ['ReadWriteOnce'], volumeName: name, storageClassName: name,
+      resources: { requests: { storage } }
+    });
+  }
+  const args = get('Deployment', 'postgres').template.spec.containers[0].args;
+  assert.deepEqual(args.slice(-4), ['-c', 'max_wal_size=256MB', '-c', 'min_wal_size=64MB']);
+});
+
 test('failed archive check preserves all dumps, success prunes oldest only', () => {
   const dir = mkdtempSync(join(tmpdir(),'mailbridge-mcp-'));
   try {
@@ -127,14 +138,14 @@ test('failed archive check preserves all dumps, success prunes oldest only', () 
     stub('pg_dump','touch .partial');
     stub('pg_restore','exit 1');
     const dumps = () => readdirSync(dir).filter(n=>n.endsWith('.dump')).sort();
-    for(let i=10;i<24;i++) stub('mailbridge-200001'+i+'T000000Z.dump','');
+    for(let i=10;i<17;i++) stub('mailbridge-200001'+i+'T000000Z.dump','');
     const before = dumps();
     assert.throws(run);
     assert.deepEqual(dumps(),before);
     assert.ok(!readdirSync(dir).includes('.partial'));
     stub('pg_restore','exit 0');
     run();
-    assert.equal(dumps().length,14);
+    assert.equal(dumps().length,7);
     assert.deepEqual(dumps().slice(0,-1),before.slice(1));
   } finally { rmSync(dir,{recursive:true}); }
 });

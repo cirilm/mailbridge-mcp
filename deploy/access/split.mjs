@@ -34,12 +34,6 @@ export function split(list) {
     item.kind === kind && item.metadata.name === 'mailbridge-mcp-' + role).spec;
   const source = (kind, role) => find(list, kind, role);
   const target = (kind, role) => find(expected, kind, role);
-  for (const role of ['data', 'backup']) {
-    const pvc = source('PersistentVolumeClaim', role);
-    const ref = target('PersistentVolumeClaim', role);
-    ref.storageClassName = checked(pvc.storageClassName, domain);
-    ref.resources.requests.storage = checked(pvc.resources.requests.storage, /^[1-9][0-9]{0,4}Gi$/);
-  }
   for (const role of ['app', 'postgres', 'valkey']) {
     const pod = source('Deployment', role).template.spec;
     const ref = target('Deployment', role).template.spec;
