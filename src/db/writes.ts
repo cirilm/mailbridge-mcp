@@ -1,3 +1,4 @@
+import { reserve } from "./quotas.js";
 import { identityEnabled } from "./identity.js";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
@@ -80,7 +81,7 @@ async function expire(c: Client, userId?: string) {
 const expiry = "floor(extract(epoch FROM expires_at)*1000)::bigint AS deadline";
 
 export class WriteStore {
-  constructor(private readonly pool: pg.Pool) {}
+  constructor(private readonly pool: pg.Pool, private readonly quotaLimit?:number) {}
 
   private async transaction<T>(work: (c: Client) => Promise<T>): Promise<T> {
     const c = await this.pool.connect();
@@ -102,6 +103,8 @@ export class WriteStore {
     await this.transaction(async (c) => {
       await lockOwner(c, a.userId, !draft);
       await authorize(c, a, draft ? "draft" : "send", draft);
+      if (this.quotaLimit && !await reserve(c,a.userId,draft ? "create_draft" : "send_draft",this.quotaLimit))
+        throw new AdapterError("rate_limited");
       await charge(c, a, draft ? "create_draft" : "review_draft");
       await audit(c, a, draft ? "create_draft" : "send_draft", "requested", draft);
     });

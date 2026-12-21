@@ -13,6 +13,7 @@ export function isOAuthProvider(value: unknown): value is OAuthProvider {
  * a read followed by a write.
  */
 export interface RedisLike {
+  incrementWindow?(key:string, ttlMs:number): Promise<number>;
   /** `SET key value PX ttlMs [NX]`. Resolves true when the value was stored. */
   setPx(key: string, value: string, ttlMs: number, onlyIfAbsent: boolean): Promise<boolean>;
   /** `GETDEL`: atomic read and delete. */

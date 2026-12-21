@@ -27,7 +27,7 @@ it("requires a bound single-use state, code, exact redirect, PKCE and signed ID 
   const signup = vi.fn(async () => "owner");
   const handler = signupHandler({PUBLIC_URL:origin,AUTH_MODE:"public",OIDC_ISSUER:issuer,OIDC_PROVIDERS:"google",
     GOOGLE_ELIGIBILITY:"all",SIGNUP_ENABLED:"true",SIGNUP_CLIENT_ID:"client",SIGNUP_CLIENT_SECRET:"synthetic",
-    QUOTA_PER_MINUTE:"10"},new FakeRedis(),{signup},network,async () => true)!;
+    QUOTA_PER_MINUTE:"10",PREAUTH_PER_MINUTE:"20",SIGNUP_PER_MINUTE:"2"},new FakeRedis(),{signup},network,async () => true)!;
   const server = createServer(handler).listen(0,"127.0.0.1");
   await once(server,"listening");
   const base = "http://127.0.0.1:"+(server.address() as {port:number}).port;

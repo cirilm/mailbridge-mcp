@@ -24,6 +24,23 @@ describe.skipIf(!bin)("isolated PostgreSQL approval transactions", () => {
       VALUES ('u','a','owner@example.test','label','fake','gmail','oauth2','confirm','{draft,send}')`);
     account = (await store.getAccount("u", "a"))!;
   });
+  it("reserves whole groups atomically across callers and charges writes once", async () => {
+    const limited = new Store(pool,false,1);
+    const results = await Promise.all(Array.from({length:12},() => limited.reserve("u","search_messages",7,3)));
+    expect(results.filter(Boolean)).toHaveLength(2);
+    expect(await limited.reserve("u","search_messages",7,1)).toBe(true);
+    expect(await limited.reserve("v","search_messages",7,7)).toBe(true);
+    expect(await limited.reserve("u","list_accounts",7,7)).toBe(true);
+    await limited.writes.begin(account);
+    await expect(limited.writes.begin(account)).rejects.toMatchObject({code:"rate_limited"});
+    const input = await deliver();
+    await limited.writes.decide(input);
+    expect((await pool.query("SELECT used FROM tool_quotas WHERE tool='send_draft'")).rows).toEqual([{used:1}]);
+    await pool.query("UPDATE tool_quotas SET window_start=window_start-interval '2 days'");
+    await limited.pruneQuotas();
+    expect((await pool.query("SELECT FROM tool_quotas")).rowCount).toBe(0);
+  });
+
   function draft(id = "d"): DraftSnapshot {
     return {
       draftId: id, accountId: "a", from: { email: account.address }, to: [{ email: "to@example.test" }],

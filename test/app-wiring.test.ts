@@ -759,3 +759,38 @@ describe("start-up validation", () => {
     expect(() => createMailbridgeApp(deps(valid(), { createStorage: () => ({}) as AttachmentStorage }))).toThrow("storage is incomplete");
   });
 });
+
+it("enforces public metadata, scope boundaries and socket limits before dispatch", async () => {
+  const store = new (await import("../src/db/store.js")).Store(new FakePg().pool(),false,5);
+  vi.spyOn(store,"pruneQuotas").mockResolvedValue();
+  const lookup = vi.spyOn(store,"grantForToken").mockResolvedValue({userId:"u",scopes:["draft"]});
+  const incrementWindow = vi.fn(async (_key:string) => 1);
+  const log = {warn:vi.fn(),error:vi.fn()};
+  const app = createMailbridgeApp({store,redis:Object.assign(new FakeRedis(),{incrementWindow}),log,
+    masterKey:MASTER_KEY,config:{PUBLIC_URL:ORIGIN,AUTH_MODE:"public",OIDC_ISSUER:"https://issuer.example.test",
+      OIDC_PROVIDERS:"google",GOOGLE_ELIGIBILITY:"all",SQL_BEARER_ENABLED:"true",PREAUTH_PER_MINUTE:"50",
+      QUOTA_PER_MINUTE:"5",ATTACHMENT_LINKS_ENABLED:"false"}});
+  await new Promise<void>(resolve => app.server.listen(0,"127.0.0.1",resolve));
+  const base = "http://127.0.0.1:"+(app.server.address() as AddressInfo).port;
+  const post = (body:unknown,path="/mcp") => fetch(base+path,{method:"POST",body:JSON.stringify(body),
+    headers:{authorization:"Bearer "+BEARER,"x-forwarded-for":"192.0.2.1","content-type":"application/json"}});
+  try {
+    for (const suffix of ["","/mcp"])
+      expect(await (await fetch(base+"/.well-known/oauth-protected-resource"+suffix)).json()).toMatchObject({resource:ORIGIN+"/mcp"});
+    expect((await fetch(base+"/mcp")).headers.get("www-authenticate")).toContain("resource_metadata");
+    expect((await post([])).status).toBe(400);
+    for (const name of ["list_accounts","search_messages","get_message","get_attachment","send_draft","create_draft"]) {
+      const r = await post({method:"tools/call",params:{name,arguments:{forward_message_id:"m"}}});
+      expect(r.status).toBe(403);
+      expect(await r.json()).toEqual({error:"insufficient_scope"});
+    }
+    expect((await post({},"/oauth/gmail/start")).status).toBe(403);
+    lookup.mockClear();
+    incrementWindow.mockResolvedValueOnce(51).mockRejectedValueOnce(new Error(BEARER));
+    expect((await post({})).status).toBe(429);
+    expect((await post({})).status).toBe(503);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(new Set(incrementWindow.mock.calls.map(([key]) => key))).toEqual(new Set(["preauth:127.0.0.1"]));
+    expect(JSON.stringify([log.warn.mock.calls,log.error.mock.calls])).not.toContain(BEARER);
+  } finally { app.server.close(); }
+});

@@ -14,6 +14,7 @@ export class ConfigError extends Error {
 /** An empty value (`NAME=` in an env file) counts as not set. */
 const unsetIfEmpty = (value: unknown): unknown => (value === "" ? undefined : value);
 
+import { quotaSettings } from "./db/quotas.js";
 import { signupSettings } from "./signup.js";
 import { authFields, federation } from "./auth.js";
 const Env = z.object({
@@ -167,7 +168,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // Fail at start, not at the first attachment request.
   attachmentLinkSettings(parsed.data);
   telegramSettings(parsed.data);
-  try { federation(parsed.data); signupSettings(parsed.data); } catch { throw new ConfigError("Invalid federation configuration"); }
+  try { federation(parsed.data); signupSettings(parsed.data); quotaSettings(parsed.data); } catch { throw new ConfigError("Invalid federation configuration"); }
   if (parsed.data.OCR_ENABLED === "true") {
     let ocr;
     try {

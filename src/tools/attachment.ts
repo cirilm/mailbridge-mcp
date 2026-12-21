@@ -252,6 +252,8 @@ async function getAttachment(
 
   const ocr = args.mode === "ocr" ? deps.attachments?.ocr : undefined;
   if (args.mode === "ocr" && !ocr) return refuse("not_implemented", "OCR is disabled.");
+  if (ctx.reserveRead && !await ctx.reserveRead("get_attachment",1))
+    return refuse("rate_limited",new AdapterError("rate_limited").message);
   const fetchLimit = ocr?.limits.maxInputBytes ?? (args.mode === "text" ? MAX_ATTACHMENT_BYTES : args.max_bytes);
   let scan: Uint8Array | undefined;
 

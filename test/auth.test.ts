@@ -45,3 +45,14 @@ it("requires explicit eligibility and unambiguous claims", () => {
   expect(requiredScopes({method:"tools/call",params:{name:"create_draft",arguments:{attachments:[{source_message_id:"m"}]}}}))
     .toEqual(["draft","read"]);
 });
+
+it("rejects issuer substitution and insecure key endpoints without contacting them", async () => {
+  for (const doc of [{issuer:"https://other.example.test",jwks_uri:"https://other.example.test/keys"},
+    {issuer:env.OIDC_ISSUER,jwks_uri:"http://issuer.example.test/keys"}]) {
+    const network = vi.fn(async () => Response.json(doc));
+    const auth = authentication(env,{} as Store,network);
+    expect(await auth.authenticate("invalid.jwt.value")).toBeNull();
+    expect(await auth.authenticate("another.jwt.value")).toBeNull();
+    expect(network).toHaveBeenCalledOnce();
+  }
+});

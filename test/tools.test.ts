@@ -91,6 +91,7 @@ function adapterOf(provider: Provider, search?: SearchFn, getMessage?: GetMessag
 }
 
 interface HarnessOptions {
+  reserveRead?:ToolContext["reserveRead"];
   accounts: Account[];
   imap?: SearchFn;
   gmail?: SearchFn;
@@ -112,6 +113,7 @@ afterEach(async () => {
 async function harness(options: HarnessOptions) {
   const auditRows: AuditRow[] = [];
   const ctx: ToolContext = {
+    reserveRead:options.reserveRead,
     userId: USER,
     listAccounts: async () => [...options.accounts],
     getAccount: options.getAccount ?? (async (id) => options.accounts.find((a) => a.accountId === id) ?? null),
@@ -542,6 +544,16 @@ describe("search_messages: account_id all", () => {
     const res = await call("search_messages", { account_id: "all" });
     expect(res.data.error).toBe("not_found");
     expect(gmail).not.toHaveBeenCalled();
+  });
+
+  it("reserves attempted accounts together before any credentials and excludes skipped accounts", async () => {
+    const accounts = Array.from({length:12},(_,i) => account("a"+i,"gmail"));
+    const reserveRead = vi.fn(async () => false);
+    const credentialsFor = vi.fn(async () => ({}));
+    const { call } = await harness({accounts,reserveRead,credentialsFor});
+    expect((await call("search_messages",{account_id:"all"})).data.error).toBe("rate_limited");
+    expect(reserveRead).toHaveBeenCalledExactlyOnceWith("search_messages",10);
+    expect(credentialsFor).not.toHaveBeenCalled();
   });
 
   it("bounds the fan-out: at most MAX_ALL_ACCOUNTS searched, default first, the rest skipped, limited concurrency", async () => {

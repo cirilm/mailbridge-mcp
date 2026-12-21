@@ -9,6 +9,13 @@ export type RedisClient = Pick<Redis, "set" | "getdel" | "eval">;
 
 export function redisLike(client: RedisClient): RedisLike {
   return {
+    async incrementWindow(key,ttlMs) {
+      const count = await client.eval(`local n = redis.call("INCR", KEYS[1])
+        if n == 1 then redis.call("PEXPIRE", KEYS[1], ARGV[1]) end
+        return n`, 1, key, ttlMs);
+      if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) throw new Error("Counter unavailable");
+      return count;
+    },
     async setPx(key, value, ttlMs, onlyIfAbsent) {
       const reply = onlyIfAbsent ? await client.set(key, value, "PX", ttlMs, "NX") : await client.set(key, value, "PX", ttlMs);
       return reply === "OK";

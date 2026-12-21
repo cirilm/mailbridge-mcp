@@ -97,6 +97,12 @@ export async function guarded(run: () => Promise<ToolResult>): Promise<ToolResul
 
 export type AuditEntry = Parameters<ToolContext["audit"]>[0];
 
+async function quotaDenied(ctx:ToolContext, tool:string, accounts:Account[]) {
+  const error = new AdapterError("rate_limited");
+  const audited = await writeAudit(ctx,accounts.map(a => ({accountId:a.accountId,tool,result:auditResult(error)})));
+  return audited ? failureFrom(error) : internalError();
+}
+
 export function auditResult(error?: AdapterError): string {
   return error ? `error:${error.code}` : "ok";
 }
@@ -393,6 +399,7 @@ async function searchMessages(ctx: ToolContext, deps: ToolDeps, args: SearchArgs
         : await ownedAccount(ctx, args.account_id);
     if (owned === null) return noMatchingAccount(ctx, "search_messages");
 
+    if (ctx.reserveRead && !await ctx.reserveRead("search_messages",1)) return quotaDenied(ctx,"search_messages",[owned]);
     const outcome = await searchOne(ctx, deps, owned, query);
     const audited = await writeAudit(ctx, [
       { accountId: owned.accountId, tool: "search_messages", result: auditResult(outcome.ok ? undefined : outcome.error) },
@@ -409,6 +416,8 @@ async function searchMessages(ctx: ToolContext, deps: ToolDeps, args: SearchArgs
   const searched = owned.slice(0, MAX_ALL_ACCOUNTS);
   const skipped = owned.slice(MAX_ALL_ACCOUNTS);
 
+  if (ctx.reserveRead && !await ctx.reserveRead("search_messages",searched.length))
+    return quotaDenied(ctx,"search_messages",searched);
   const outcomes = await mapLimit(searched, ALL_CONCURRENCY, (account) => searchOne(ctx, deps, account, query));
   const audited = await writeAudit(
     ctx,
@@ -495,6 +504,7 @@ async function getMessage(ctx: ToolContext, deps: ToolDeps, args: GetMessageArgs
   // An unknown account, another user's account and a malformed id all look the same to the caller.
   const account = await ownedAccount(ctx, parts.accountId);
   if (account === null) return noMatchingAccount(ctx, "get_message");
+  if (ctx.reserveRead && !await ctx.reserveRead("get_message",1)) return quotaDenied(ctx,"get_message",[account]);
 
   let data: Record<string, unknown> | undefined;
   let error: AdapterError | undefined;

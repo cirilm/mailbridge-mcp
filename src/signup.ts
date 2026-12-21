@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import * as oidc from "openid-client";
 import { z } from "zod";
 import { federation, secure, type AuthEnv } from "./auth.js";
+import { quotaSettings } from "./db/quotas.js";
 import { IdentityConflict, type IdentityStore } from "./db/identity.js";
 import type { RedisLike } from "./oauth/types.js";
 
@@ -14,7 +15,7 @@ const ttl = 300_000;
 export function signupSettings(env: AuthEnv) {
   if (env.SIGNUP_ENABLED !== "true") return;
   const policy = federation(env);
-  if (!policy || !env.SIGNUP_CLIENT_ID?.trim() || !env.SIGNUP_CLIENT_SECRET?.trim() || !env.QUOTA_PER_MINUTE)
+  if (!policy || !env.SIGNUP_CLIENT_ID?.trim() || !env.SIGNUP_CLIENT_SECRET?.trim() || !quotaSettings(env)?.signup)
     throw new Error("Incomplete signup settings");
   return { ...policy, clientId:env.SIGNUP_CLIENT_ID, secret:env.SIGNUP_CLIENT_SECRET };
 }

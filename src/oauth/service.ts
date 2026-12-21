@@ -23,6 +23,7 @@ export interface OAuthServiceDeps {
     | "replaceCredentials"
     | "markReauthRequired"
   >;
+  reserveConnect?: (owner:string) => Promise<boolean>;
   auth: ReturnType<typeof import("../auth.js").authentication>;
   redis: RedisLike;
   masterKey: Buffer;
@@ -77,7 +78,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     credentials,
     async handle(req, res) {
       if (onboarding === undefined) return false;
-      return handleOAuthRequest({ onboarding, ...deps.auth, log: deps.log }, req, res);
+      return handleOAuthRequest({ onboarding, reserveConnect:deps.reserveConnect, ...deps.auth, log: deps.log }, req, res);
     },
   };
 }

@@ -1,3 +1,4 @@
+import { reserve, type Operation } from "./quotas.js";
 import { IdentityStore, identityEnabled } from "./identity.js";
 import { accountQuery, attachProvision } from "./imap.js";
 import { createHash } from "node:crypto";
@@ -31,9 +32,17 @@ export type ConnectOutcome = { kind: "rejected" } | { kind: "connected"; account
 export class Store {
   readonly identities: IdentityStore;
   readonly writes: WriteStore;
-  constructor(private readonly pool: pg.Pool, private readonly imapEnabled = false) {
+  constructor(private readonly pool: pg.Pool, private readonly imapEnabled = false, readonly quotaLimit?: number) {
     this.identities = new IdentityStore(pool);
-    this.writes = new WriteStore(pool);
+    this.writes = new WriteStore(pool,quotaLimit);
+  }
+
+  reserve(owner:string, tool:Operation, limit:number, units = 1) {
+    return reserve(this.pool,owner,tool,limit,units);
+  }
+
+  async pruneQuotas() {
+    await this.pool.query("DELETE FROM tool_quotas WHERE window_start < clock_timestamp()-interval '1 day'");
   }
 
   async grantForToken(bearer: string) {

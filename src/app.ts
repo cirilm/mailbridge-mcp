@@ -10,6 +10,7 @@
  *
  * Nothing is logged except fixed messages and counters: no error objects, URLs, tokens or mail content.
  */
+import { quotaSettings } from "./db/quotas.js";
 import { signupHandler } from "./signup.js";
 import { authentication, requiredScopes, scopes, type AuthEnv } from "./auth.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -37,7 +38,7 @@ import type { AttachmentToolOptions } from "./tools/attachment.js";
 /** The database operations the application uses. `Store` in production, a fake in tests. */
 export type AppStore = Pick<
   Store,
-  | "writes"
+  | "writes" | "quotaLimit" | "reserve" | "pruneQuotas"
   | "grantForToken" | "identities"
   | "listAccounts"
   | "getAccount"
@@ -161,9 +162,13 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
   };
 
   const auth = authentication(deps.config, deps.store, deps.issuerFetch);
-  const signup = signupHandler(deps.config,deps.redis,deps.store.identities,deps.issuerFetch);
+  const caps = quotaSettings(deps.config);
+  if (caps && (!deps.redis.incrementWindow || deps.store.quotaLimit !== caps.tool)) throw new Error("Quota enforcement unavailable");
+  const signup = signupHandler(deps.config,deps.redis,deps.store.identities,deps.issuerFetch,
+    caps?.signup ? () => deps.store.reserve("", "signup", caps.signup!) : undefined);
   const oauth = createOAuthService({
     auth,
+    reserveConnect: caps && (owner => deps.store.reserve(owner,"connect",caps.tool)),
     config: deps.config,
     store: deps.store,
     redis: deps.redis,
@@ -175,6 +180,7 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
   function contextFor(userId: string): ToolContext {
     return {
       userId,
+      reserveRead: caps && ((tool,units) => deps.store.reserve(userId,tool,caps.tool,units)),
       listAccounts: () => deps.store.listAccounts(userId),
       getAccount: (id) => deps.store.getAccount(userId, id),
       // Onboarded OAuth accounts get a refreshed access token (Redis lock + compare-and-swap);
@@ -213,7 +219,10 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     await transport.handleRequest(req, res, body);
   }
 
-  const server = createServer((req, res) => {
+  const server = createServer((req,res) => {
+    dispatch(req,res).catch(() => { if (!res.headersSent) res.writeHead(503).end(); });
+  });
+  async function dispatch(req:IncomingMessage,res:ServerResponse) {
     let url: URL;
     try {
       url = new URL(req.url ?? "/", deps.config.PUBLIC_URL);
@@ -227,6 +236,13 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
         if (!res.headersSent) res.writeHead(500).end();
       });
       return;
+    }
+    if (caps && (url.pathname === "/mcp" || url.pathname.startsWith("/oauth/") || url.pathname.startsWith("/signup/"))) {
+      const ip = req.socket.remoteAddress;
+      if (!ip) return void res.writeHead(503).end();
+      const count = await deps.redis.incrementWindow!("preauth:"+ip,60_000);
+      if (!Number.isSafeInteger(count) || count < 1) return void res.writeHead(503).end();
+      if (count > caps.ip) return void res.writeHead(429).end();
     }
     if (signup && url.pathname.startsWith("/signup/")) {
       signup(req,res).catch(() => { if (!res.headersSent) res.writeHead(500).end(); });
@@ -262,8 +278,14 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
       return;
     }
     res.writeHead(404).end();
-  });
+  }
 
+  if (caps) server.once("listening", () => {
+    const prune = () => deps.store.pruneQuotas().catch(() => deps.log.warn({},"quota cleanup failed"));
+    void prune();
+    const timer = setInterval(prune,3600_000).unref();
+    server.once("close", () => clearInterval(timer));
+  });
   if (!deps.approvalChannel) return { server, attachmentLinks: link !== undefined };
   const decisionSink = new ApprovalService(deps.store.writes, deps.approvalChannel, adapterFor, contextFor);
   let busy = false;

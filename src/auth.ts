@@ -6,7 +6,7 @@ import type { VerifiedIdentity } from "./db/identity.js";
 const optional = z.string().optional();
 export const authFields = {
   SIGNUP_ENABLED:z.enum(["true","false"]).optional(), SIGNUP_CLIENT_ID:optional, SIGNUP_CLIENT_SECRET:optional,
-  QUOTA_PER_MINUTE:optional,
+  QUOTA_PER_MINUTE:optional, PREAUTH_PER_MINUTE:optional, SIGNUP_PER_MINUTE:optional,
   AUTH_MODE: z.enum(["private","public"]).optional(), SQL_BEARER_ENABLED: z.enum(["true","false"]).optional(),
   OIDC_ISSUER: optional, OIDC_PROVIDERS: optional, GOOGLE_ELIGIBILITY: optional, MICROSOFT_TENANTS: optional,
   CLAIM_PROVIDER: optional, CLAIM_GOOGLE_SUB: optional, CLAIM_MICROSOFT_TID: optional, CLAIM_MICROSOFT_OID: optional,
@@ -37,7 +37,7 @@ export function secure(value: unknown) {
 export function federation(env: AuthEnv) {
   const fields = schema.parse(env);
   if (fields.AUTH_MODE !== "public") {
-    check(Object.entries(fields).every(([k,v]) => !v || ["AUTH_MODE","SQL_BEARER_ENABLED","QUOTA_PER_MINUTE"].includes(k) || (k === "SIGNUP_ENABLED" && v === "false")));
+    check(Object.entries(fields).every(([k,v]) => !v || ["AUTH_MODE","SQL_BEARER_ENABLED","QUOTA_PER_MINUTE","PREAUTH_PER_MINUTE","SIGNUP_PER_MINUTE"].includes(k) || (k === "SIGNUP_ENABLED" && v === "false")));
     check(fields.SQL_BEARER_ENABLED !== "false");
     return;
   }
@@ -55,7 +55,7 @@ export function federation(env: AuthEnv) {
   const defaults = ["mailbridge_provider","google_sub","microsoft_tid","microsoft_oid"];
   const names = [fields.CLAIM_PROVIDER,fields.CLAIM_GOOGLE_SUB,fields.CLAIM_MICROSOFT_TID,fields.CLAIM_MICROSOFT_OID]
     .map((n,i) => n ?? defaults[i]!);
-  const reserved = "iss sub aud exp iat nbf jti azp nonce auth_time acr amr at_hash c_hash s_hash sid scope scp client_id email email_verified hd tid oid name groups roles cnf act resource constructor prototype toString".toLowerCase().split(" ");
+  const reserved = "iss sub aud exp iat nbf jti azp nonce auth_time acr amr at_hash c_hash s_hash sid scope scp client_id email email_verified hd tid oid name groups roles preferred_username given_name family_name middle_name nickname profile picture website gender birthdate zoneinfo locale phone_number phone_number_verified address updated_at username permissions entitlements may_act cnf act resource constructor prototype toString".toLowerCase().split(" ");
   check(new Set(names.map(n => n.toLowerCase())).size === 4 && names.every((n,i) =>
     /^[a-zA-Z][a-zA-Z0-9_.-]{0,95}$/.test(n) && !reserved.includes(n.toLowerCase()) &&
     (!defaults.includes(n.toLowerCase()) || n === defaults[i])));
@@ -79,6 +79,7 @@ export function authentication(env: AuthEnv, store: Pick<Store,"grantForToken"|"
   const policy = federation(env);
   let keys: Promise<ReturnType<typeof createRemoteJWKSet>> | undefined;
   let retry = 0;
+  let nextKeyFetch = 0;
   async function discover() {
     check(policy && Date.now() >= retry);
     retry = Date.now() + 30_000;
@@ -88,7 +89,11 @@ export function authentication(env: AuthEnv, store: Pick<Store,"grantForToken"|"
     const doc = await response.json();
     check(doc.issuer === policy.issuer);
     return createRemoteJWKSet(secure(doc.jwks_uri), {
-      [customFetch]: network, cooldownDuration: 30_000, cacheMaxAge: 600_000, timeoutDuration: 5000,
+      [customFetch]: async (url,options) => {
+        check(Date.now() >= nextKeyFetch);
+        nextKeyFetch = Date.now() + 30_000;
+        return network(url,{...options,redirect:"error"});
+      }, cooldownDuration: 30_000, cacheMaxAge: 600_000, timeoutDuration: 5000,
     });
   }
   const authenticate: Authenticate = async token => {
