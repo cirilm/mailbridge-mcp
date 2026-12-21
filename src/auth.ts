@@ -5,6 +5,8 @@ import type { VerifiedIdentity } from "./db/identity.js";
 
 const optional = z.string().optional();
 export const authFields = {
+  SIGNUP_ENABLED:z.enum(["true","false"]).optional(), SIGNUP_CLIENT_ID:optional, SIGNUP_CLIENT_SECRET:optional,
+  QUOTA_PER_MINUTE:optional,
   AUTH_MODE: z.enum(["private","public"]).optional(), SQL_BEARER_ENABLED: z.enum(["true","false"]).optional(),
   OIDC_ISSUER: optional, OIDC_PROVIDERS: optional, GOOGLE_ELIGIBILITY: optional, MICROSOFT_TENANTS: optional,
   CLAIM_PROVIDER: optional, CLAIM_GOOGLE_SUB: optional, CLAIM_MICROSOFT_TID: optional, CLAIM_MICROSOFT_OID: optional,
@@ -35,7 +37,7 @@ export function secure(value: unknown) {
 export function federation(env: AuthEnv) {
   const fields = schema.parse(env);
   if (fields.AUTH_MODE !== "public") {
-    check(Object.entries(fields).every(([k,v]) => !v || ["AUTH_MODE","SQL_BEARER_ENABLED"].includes(k)));
+    check(Object.entries(fields).every(([k,v]) => !v || ["AUTH_MODE","SQL_BEARER_ENABLED","QUOTA_PER_MINUTE"].includes(k) || (k === "SIGNUP_ENABLED" && v === "false")));
     check(fields.SQL_BEARER_ENABLED !== "false");
     return;
   }

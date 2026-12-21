@@ -10,6 +10,7 @@
  *
  * Nothing is logged except fixed messages and counters: no error objects, URLs, tokens or mail content.
  */
+import { signupHandler } from "./signup.js";
 import { authentication, requiredScopes, scopes, type AuthEnv } from "./auth.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -160,6 +161,7 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
   };
 
   const auth = authentication(deps.config, deps.store, deps.issuerFetch);
+  const signup = signupHandler(deps.config,deps.redis,deps.store.identities,deps.issuerFetch);
   const oauth = createOAuthService({
     auth,
     config: deps.config,
@@ -224,6 +226,10 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
         deps.log.warn({}, "telegram webhook failed");
         if (!res.headersSent) res.writeHead(500).end();
       });
+      return;
+    }
+    if (signup && url.pathname.startsWith("/signup/")) {
+      signup(req,res).catch(() => { if (!res.headersSent) res.writeHead(500).end(); });
       return;
     }
     if (auth.policy && ["/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"].includes(url.pathname)) {
