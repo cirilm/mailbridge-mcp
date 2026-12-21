@@ -857,7 +857,7 @@
                     "command": [
                       "sh",
                       "-ec",
-                      "test \"$(valkey-cli ping)\" = PONG && unset VALKEYCLI_AUTH && case \"$(valkey-cli ping)\" in NOAUTH*) exit 0;; *) exit 1;; esac"
+                      "test -n \"$VALKEYCLI_AUTH\"\nreply=$(REDISCLI_AUTH=\"$VALKEYCLI_AUTH\" valkey-cli ping)\ntest \"$reply\" = PONG\nunset REDISCLI_AUTH VALKEYCLI_AUTH\nreply=$(valkey-cli ping)\ncase \"$reply\" in NOAUTH*) exit 0;; *) exit 1;; esac"
                     ]
                   },
                   "periodSeconds": 5,
@@ -869,7 +869,7 @@
                     "command": [
                       "sh",
                       "-ec",
-                      "test \"$(valkey-cli ping)\" = PONG && unset VALKEYCLI_AUTH && case \"$(valkey-cli ping)\" in NOAUTH*) exit 0;; *) exit 1;; esac"
+                      "test -n \"$VALKEYCLI_AUTH\"\nreply=$(REDISCLI_AUTH=\"$VALKEYCLI_AUTH\" valkey-cli ping)\ntest \"$reply\" = PONG\nunset REDISCLI_AUTH VALKEYCLI_AUTH\nreply=$(valkey-cli ping)\ncase \"$reply\" in NOAUTH*) exit 0;; *) exit 1;; esac"
                     ]
                   },
                   "periodSeconds": 5,
@@ -880,7 +880,7 @@
                     "command": [
                       "sh",
                       "-ec",
-                      "test \"$(valkey-cli ping)\" = PONG && unset VALKEYCLI_AUTH && case \"$(valkey-cli ping)\" in NOAUTH*) exit 0;; *) exit 1;; esac"
+                      "test -n \"$VALKEYCLI_AUTH\"\nreply=$(REDISCLI_AUTH=\"$VALKEYCLI_AUTH\" valkey-cli ping)\ntest \"$reply\" = PONG\nunset REDISCLI_AUTH VALKEYCLI_AUTH\nreply=$(valkey-cli ping)\ncase \"$reply\" in NOAUTH*) exit 0;; *) exit 1;; esac"
                     ]
                   },
                   "periodSeconds": 20,
@@ -995,7 +995,7 @@
                 "resources": {
                   "requests": {
                     "cpu": "50m",
-                    "memory": "64Mi"
+                    "memory": "128Mi"
                   },
                   "limits": {
                     "cpu": "1",
