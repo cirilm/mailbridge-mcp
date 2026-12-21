@@ -8,6 +8,10 @@ import { NotImplementedError } from "./types.js";
  * returned to MCP clients and written to logs unchanged.
  */
 export type AdapterErrorCode =
+  | "insufficient_scope"
+  | "draft_changed"
+  | "invalid_draft"
+  | "send_unknown"
   | "auth_expired"
   | "not_found"
   | "rate_limited"
@@ -17,6 +21,10 @@ export type AdapterErrorCode =
   | "unsupported_content";
 
 const SAFE_MESSAGES: Readonly<Record<AdapterErrorCode, string>> = {
+  insufficient_scope: "Reconnect the account with the required mail permissions.",
+  draft_changed: "The draft changed after review. Request a new approval.",
+  invalid_draft: "The draft cannot be verified for sending.",
+  send_unknown: "Delivery is uncertain. Check the mailbox before taking further action.",
   auth_expired: "The mailbox credentials are expired or were rejected. Reconnect the account.",
   not_found: "The requested item was not found or is no longer valid.",
   rate_limited: "The mail provider is rate limiting requests. Try again later.",

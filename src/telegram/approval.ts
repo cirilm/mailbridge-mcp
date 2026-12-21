@@ -1,15 +1,4 @@
-/**
- * Telegram send approval (grammY). Planned for P1.
- *
- * Flow:
- *  1. send_draft on a `confirm` account → service re-reads the draft, computes its content hash,
- *     stores an ApprovalToken (src/policy/sendPolicy.ts) in Redis with a 10-minute TTL.
- *  2. Bot sends the user: account, recipients, subject, attachment names + Approve / Reject buttons.
- *     The callback data carries only an opaque approval id, never the token itself.
- *  3. Approve → token is consumed (single use, Redis GETDEL), draft is re-read, hash compared, then sent.
- *
- * Users link Telegram during onboarding via a one-time /start code; chat id is stored in users.telegram_chat.
- */
+/** Times are Unix milliseconds. Telegram identifiers are canonical decimal strings. */
 export interface ApprovalRequest {
   userId: string;
   accountLabel: string;
@@ -20,5 +9,30 @@ export interface ApprovalRequest {
 }
 
 export interface ApprovalChannel {
-  requestApproval(req: ApprovalRequest): Promise<{ approvalId: string }>;
+  requestApproval(req: ApprovalRequest & {
+    approvalId: string;
+    accountAddress: string;
+    bccCount: number;
+    expiresAt: number;
+  }): Promise<void>;
+  finalize(approvalId: string, outcome: "sent" | "rejected" | "expired" | "failed"): Promise<void>;
+}
+
+export interface ApprovalDecisionSink {
+  onDecision(input: {
+    approvalId: string;
+    decision: "approve" | "reject";
+    telegramUserId: string;
+    chatId: string;
+  }): Promise<void>;
+}
+
+export interface TelegramBindingService {
+  issueCode(userId: string): Promise<{ code: string; expiresAt: number }>;
+  /** The sender's userId here is a Telegram ID. */
+  consume(code: string, sender: {
+    userId: string;
+    chatId: string;
+    chatType: string;
+  }): Promise<"bound" | "invalid">;
 }

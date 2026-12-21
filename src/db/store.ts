@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import pg from "pg";
-import type { Account } from "../adapters/types.js";
+import type { Account, WriteCapability } from "../adapters/types.js";
 
 /** An account row found (and locked) while connecting a mailbox. */
 export interface ExistingAccount {
@@ -14,7 +14,13 @@ export interface ExistingAccount {
 /** What `connectOAuthAccount` should write, decided inside its transaction. */
 export type ConnectPlan =
   | { kind: "reject" }
-  | { kind: "write"; accountId: string; /** Encrypted envelope, sealed for `accountId`. */ credentials: string };
+  | {
+      kind: "write";
+      accountId: string;
+      grantedCapabilities?: readonly WriteCapability[];
+      /** Encrypted envelope, sealed for `accountId`. */
+      credentials: string;
+    };
 
 export type ConnectOutcome = { kind: "rejected" } | { kind: "connected"; accountId: string; created: boolean };
 
@@ -60,7 +66,7 @@ export class Store {
    * up, while rows that merely reference the user stay writable), then the existing account row for
    * the address, if any. `plan` runs inside the transaction with that locked row and decides what to
    * write; it must return the existing account's id when there is one. A reconnect keeps the account
-   * id, label, send policy, default flag and recipient rules and only replaces the credentials and
+   * id, label, send policy, default flag and recipient rules. It replaces credentials and grants and
    * sets the status to `ok`. A new account is `draft_only` and becomes the default when the user has
    * no account yet.
    */
@@ -106,15 +112,15 @@ export class Store {
       let created = false;
       if (existing !== null) {
         await client.query(
-          "UPDATE accounts SET credentials = $3, auth_type = 'oauth2', status = 'ok' WHERE user_id = $1 AND account_id = $2",
-          [input.userId, existing.accountId, plan.credentials],
+          "UPDATE accounts SET credentials = $3, auth_type = 'oauth2', status = 'ok', granted_capabilities = $4 WHERE user_id = $1 AND account_id = $2",
+          [input.userId, existing.accountId, plan.credentials, plan.grantedCapabilities ?? []],
         );
       } else {
         const count = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM accounts WHERE user_id = $1", [input.userId]);
         await client.query(
-          `INSERT INTO accounts(account_id, user_id, provider, address, label, mailbox_type, auth_type, credentials, send_policy, is_default, status)
-           VALUES ($1, $2, $3, $4, $5, 'own', 'oauth2', $6, 'draft_only', $7, 'ok')`,
-          [plan.accountId, input.userId, input.provider, input.address, input.address, plan.credentials, (count.rows[0]?.n ?? 1) === 0],
+          `INSERT INTO accounts(account_id, user_id, provider, address, label, mailbox_type, auth_type, credentials, send_policy, is_default, status, granted_capabilities)
+           VALUES ($1, $2, $3, $4, $5, 'own', 'oauth2', $6, 'draft_only', $7, 'ok', $8)`,
+          [plan.accountId, input.userId, input.provider, input.address, input.address, plan.credentials, (count.rows[0]?.n ?? 1) === 0, plan.grantedCapabilities ?? []],
         );
         created = true;
       }
@@ -168,6 +174,9 @@ export class Store {
 
 function toAccount(row: Record<string, unknown>): Account {
   return {
+    grantedCapabilities: Array.isArray(row.granted_capabilities)
+      ? row.granted_capabilities.filter((v): v is WriteCapability => v === "draft" || v === "send")
+      : [],
     accountId: String(row.account_id),
     userId: String(row.user_id),
     provider: row.provider as Account["provider"],

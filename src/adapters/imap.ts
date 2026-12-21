@@ -5,6 +5,8 @@ import {
   type AttachmentContent,
   type Draft,
   type DraftInput,
+  type DraftSnapshot,
+  type SendResult,
   type MailAdapter,
   type Message,
   type SearchQuery,
@@ -32,10 +34,10 @@ export class ImapAdapter implements MailAdapter {
   async createDraft(_a: Account, _c: AdapterCredentials, _i: DraftInput): Promise<Draft> {
     throw new NotImplementedError(this.provider, "createDraft");
   }
-  async getDraft(_a: Account, _c: AdapterCredentials, _id: string): Promise<Draft> {
+  async getDraft(_a: Account, _c: AdapterCredentials, _id: string, _signal?: AbortSignal): Promise<DraftSnapshot> {
     throw new NotImplementedError(this.provider, "getDraft");
   }
-  async sendDraft(_a: Account, _c: AdapterCredentials, _id: string): Promise<{ messageId: string }> {
+  async sendDraft(_a: Account, _c: AdapterCredentials, _approved: DraftSnapshot, _signal?: AbortSignal): Promise<SendResult> {
     throw new NotImplementedError(this.provider, "sendDraft");
   }
   async health(_a: Account, _c: AdapterCredentials): Promise<"ok" | "reauth_required" | "error"> {

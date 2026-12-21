@@ -3,7 +3,11 @@
 export type Provider = "m365" | "gmail" | "imap";
 export type SendPolicy = "draft_only" | "confirm";
 
+export type WriteCapability = "draft" | "send";
+
 export interface Account {
+  /** Verified grants only. Missing or empty denies all writes, independent of send policy. */
+  grantedCapabilities?: readonly WriteCapability[];
   accountId: string;
   userId: string;
   provider: Provider;
@@ -111,6 +115,27 @@ export interface Draft {
   contentHash: string;
 }
 
+/** Internal only. Derive every field from the same complete provider read. Never log or persist. */
+export type DraftSnapshot = Readonly<Draft & {
+  from: Address;
+  to: readonly Address[];
+  cc: readonly Address[];
+  bcc: readonly Address[];
+  subject: string;
+  bodyText?: string;
+  bodyHtml?: string;
+  attachments: readonly (AttachmentMeta & { sha256: string })[];
+} & (
+  | { provider: "gmail"; rawMime: Buffer; threadId?: string }
+  | { provider: "imap"; rawMime: Buffer }
+  | { provider: "m365"; changeKey: string }
+)>;
+
+/** Graph may acknowledge submission without returning a message ID. */
+export interface SendResult {
+  messageId?: string;
+}
+
 /** Credentials handed to an adapter for one call. Never logged. */
 export interface AdapterCredentials {
   accessToken?: string;
@@ -143,8 +168,9 @@ export interface MailAdapter {
     options?: AttachmentReadOptions,
   ): Promise<AttachmentContent>;
   createDraft(account: Account, creds: AdapterCredentials, input: DraftInput): Promise<Draft>;
-  getDraft(account: Account, creds: AdapterCredentials, draftId: string): Promise<Draft>;
-  sendDraft(account: Account, creds: AdapterCredentials, draftId: string): Promise<{ messageId: string }>;
+  getDraft(account: Account, creds: AdapterCredentials, draftId: string, signal?: AbortSignal): Promise<DraftSnapshot>;
+  /** Submit once from the verified re-read. Never send by mutable draft ID alone or retry uncertain delivery. */
+  sendDraft(account: Account, creds: AdapterCredentials, approved: DraftSnapshot, signal?: AbortSignal): Promise<SendResult>;
   health(account: Account, creds: AdapterCredentials): Promise<"ok" | "reauth_required" | "error">;
 }
 

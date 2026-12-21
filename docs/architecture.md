@@ -76,9 +76,9 @@ Automated tests use synthetic provider responses. See [live verification status]
 | 5 | Client gets `draft_id`. **`draft_only` accounts stop here**: the user sends from their own mail app |
 | 6 | On `confirm` accounts the client calls `send_draft` |
 | 7 | Telegram message to the owner: account, recipients, subject, attachments, Approve / Reject |
-| 8 | Approve issues a one-time token bound to user, draft and content hash, valid 10 minutes |
-| 9 | Draft is re-read; if unchanged it is sent (Graph send, Gmail `drafts.send`, or SMTP + APPEND to Sent) |
-| 10–11 | Audit row with recipients and attachment hashes; client gets the sent status |
+| 8 | Approve consumes a [pending intent](approval-foundation.md) bound to owner, account, draft and hash within ten minutes of creation |
+| 9 | Re-read and verify the snapshot before claiming a single send (Graph snapshot and changeKey, Gmail or SMTP approved MIME) |
+| 10–11 | Audit row with recipient and attachment hashes; client gets the sent status |
 
 ## Credentials
 

@@ -34,6 +34,8 @@ import {
   type AttachmentReadOptions,
   type Draft,
   type DraftInput,
+  type DraftSnapshot,
+  type SendResult,
   type MailAdapter,
   type Message,
   type MessageSummary,
@@ -245,11 +247,11 @@ export class GmailAdapter implements MailAdapter {
   async createDraft(_a: Account, _c: AdapterCredentials, _i: DraftInput): Promise<Draft> {
     throw new NotImplementedError(this.provider, "createDraft");
   }
-  async getDraft(_a: Account, _c: AdapterCredentials, _id: string): Promise<Draft> {
+  async getDraft(_a: Account, _c: AdapterCredentials, _id: string, _signal?: AbortSignal): Promise<DraftSnapshot> {
     throw new NotImplementedError(this.provider, "getDraft");
   }
-  // TODO(P1): users.drafts.send
-  async sendDraft(_a: Account, _c: AdapterCredentials, _id: string): Promise<{ messageId: string }> {
+  // TODO(P1): submit the approved raw MIME bytes only
+  async sendDraft(_a: Account, _c: AdapterCredentials, _approved: DraftSnapshot, _signal?: AbortSignal): Promise<SendResult> {
     throw new NotImplementedError(this.provider, "sendDraft");
   }
   async health(_a: Account, _c: AdapterCredentials): Promise<"ok" | "reauth_required" | "error"> {

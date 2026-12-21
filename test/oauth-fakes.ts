@@ -83,6 +83,7 @@ export interface AccountRow {
   mailbox_type: string;
   auth_type: string;
   credentials: string;
+  granted_capabilities?: string[];
   send_policy: string;
   is_default: boolean;
   status: string;
@@ -284,7 +285,7 @@ export class FakePg {
       return ok([{ n: this.accounts.filter((r) => r.user_id === p[0]).length }]);
     }
 
-    if (sql.startsWith("INSERT INTO accounts(account_id, user_id, provider, address, label, mailbox_type, auth_type, credentials, send_policy, is_default, status)")) {
+    if (sql.startsWith("INSERT INTO accounts(account_id, user_id, provider, address, label, mailbox_type, auth_type, credentials, send_policy, is_default, status, granted_capabilities)")) {
       const [account_id, user_id, provider, address, label, credentials, is_default] = p as [string, string, string, string, string, string, boolean];
       if (this.accounts.some((r) => r.user_id === user_id && r.address === address)) throw new Error("unique violation");
       if (is_default && this.accounts.some((r) => r.user_id === user_id && r.is_default)) throw new Error("unique violation");
@@ -297,6 +298,7 @@ export class FakePg {
         mailbox_type: "own",
         auth_type: "oauth2",
         credentials,
+        granted_capabilities: p[7] as string[],
         send_policy: "draft_only",
         is_default,
         status: "ok",
@@ -311,11 +313,13 @@ export class FakePg {
       });
     };
 
-    if (sql === "UPDATE accounts SET credentials = $3, auth_type = 'oauth2', status = 'ok' WHERE user_id = $1 AND account_id = $2") {
+    if (sql === "UPDATE accounts SET credentials = $3, auth_type = 'oauth2', status = 'ok' WHERE user_id = $1 AND account_id = $2" ||
+        sql === "UPDATE accounts SET credentials = $3, auth_type = 'oauth2', status = 'ok', granted_capabilities = $4 WHERE user_id = $1 AND account_id = $2") {
       await waitRow(p[1]);
       const a = this.accounts.find((r) => r.user_id === p[0] && r.account_id === p[1]);
       if (!a) return ok([], 0);
       a.credentials = String(p[2]);
+      if (p.length === 4) a.granted_capabilities = p[3] as string[];
       a.auth_type = "oauth2";
       a.status = "ok";
       return ok([], 1);
