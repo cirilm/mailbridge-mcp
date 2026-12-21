@@ -96,7 +96,8 @@ describe("Graph submissions", () => {
 
   it.each([{ from: recipient("other@example.test") }, { sender: recipient("other@example.test") },
     { isDraft: false }, { bccRecipients: undefined }, { "attachments@odata.nextLink": "more" },
-    { attachments: [] }, { internetMessageHeaders: [{ name: "Bcc", value: "extra@example.test" }] },
+    { attachments: [] }, { attachments: [...item.attachments, ...item.attachments] },
+    { hasAttachments: false }, { "@odata.nextLink": "more" }, { internetMessageHeaders: [{ name: "Bcc", value: "extra@example.test" }] },
   ])("rejects incomplete or inconsistent drafts", async (diff) => {
     const a = new M365Adapter({ fetchImpl: async () => Response.json({ ...item, ...diff }) });
     await expect(a.getDraft(graph, token, "d")).rejects.toThrow();

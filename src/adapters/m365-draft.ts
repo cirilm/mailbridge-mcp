@@ -21,6 +21,7 @@ const graphDraft = version.extend({
   body: z.object({ contentType: z.enum(["html", "text"]), content: z.string() }),
   internetMessageHeaders: z.array(z.object({ name: z.string(), value: z.string() })).max(256),
   hasAttachments: z.boolean(),
+  "@odata.nextLink": z.never().optional(),
   "attachments@odata.nextLink": z.never().optional(),
   attachments: z.array(z.object({
     "@odata.type": z.literal("#microsoft.graph.fileAttachment"),
@@ -28,7 +29,7 @@ const graphDraft = version.extend({
     isInline: z.boolean(), size: z.number().int().nonnegative(),
   })).max(MAX_FILES),
 });
-const SELECT = Object.keys(graphDraft.shape).filter((k) => !k.startsWith("attachments")).join(",");
+const SELECT = Object.keys(graphDraft.shape).filter((k) => !k.startsWith("attachments") && !k.startsWith("@")).join(",");
 
 function authorize(a: Account, token: string, send = false) {
   valid(a.provider === "m365");
@@ -42,7 +43,8 @@ export async function readGraphDraft(a: Account, token: string, id: string, opts
   try {
     const response = await getJson(`${BASE}/${id}?$select=${SELECT}&$expand=attachments`, token, opts);
     const item = graphDraft.parse(response);
-    valid(item.id === id && (!item.hasAttachments || item.attachments.length));
+    valid(item.id === id && item.hasAttachments === item.attachments.some((file) => !file.isInline));
+    valid(new Set(item.attachments.map((file) => file.id)).size === item.attachments.length);
     const headers = item.internetMessageHeaders;
     const addresses = {
       from: [item.from], sender: [item.sender], to: item.toRecipients, cc: item.ccRecipients,

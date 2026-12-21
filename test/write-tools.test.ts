@@ -24,14 +24,14 @@ const input = { approvalId, telegramUserId: "1", chatId: "1", messageId: "2", de
 const close: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const f of close.splice(0)) await f(); });
 
-async function setup() {
+async function setup(options?: ConstructorParameters<typeof GmailAdapter>[0]) {
   const account = { ...owner };
   const ctx: ToolContext = {
     userId: "u", listAccounts: async () => [account],
     getAccount: async (id) => id === "a" ? account : { ...account, accountId: id, userId: id === "foreign" ? "v" : "u" },
     credentialsFor: vi.fn(async () => ({ accessToken: "fake" })), audit: vi.fn(async () => undefined),
   };
-  const adapter = new GmailAdapter({ fetchImpl: async () => { throw Error("unexpected"); } });
+  const adapter = new GmailAdapter(options ?? { fetchImpl: async () => { throw Error("unexpected"); } });
   const create = vi.spyOn(adapter, "createDraft").mockResolvedValue(snapshot);
   const read = vi.spyOn(adapter, "getDraft").mockResolvedValue(snapshot);
   const send = vi.spyOn(adapter, "sendDraft").mockResolvedValue({});
@@ -61,7 +61,7 @@ async function setup() {
     const result = await client.callTool({ name, arguments: { ...data } });
     return JSON.parse((result.content as { text: string }[])[0]!.text);
   };
-  return { ctx, account, channel, store, create, read, send, attachment, service, call };
+  return { ctx, account, channel, store, create, read, send, attachment, service, call, adapter };
 }
 
 it("resolves opaque source handles under the source owner and audits before access", async () => {
@@ -138,4 +138,43 @@ it.each(["changed", "policy", "expired", "reject", "ambiguous"])("stops on %s an
     expect(h.store.finish).toHaveBeenCalledWith("u", approvalId, "sending", "unknown", undefined);
   } else expect(h.send).not.toHaveBeenCalled();
   expect(h.channel.finalize).toHaveBeenCalledWith(approvalId, fault === "reject" ? "rejected" : "failed");
+});
+
+it("uses the current Gmail part download ID for an owned mb1 source and preserves the exact file in the created draft", async () => {
+  let downloadId = "old";
+  let raw = "";
+  const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith("/messages/m?format=full")) return Response.json({
+      id: "m", internalDate: "1767225600000", payload: {
+        mimeType: "multipart/mixed", headers: [], parts: [{
+          partId: "1", filename: "example.txt", mimeType: "text/plain", body: { attachmentId: downloadId, size: 3 },
+        }],
+      },
+    });
+    if (url.endsWith("/messages/m/attachments/new")) return Response.json({ size: 3, data: "YWJj" });
+    if (url.endsWith("/drafts")) {
+      raw = JSON.parse(String(init.body)).message.raw;
+      return Response.json({ id: "d" });
+    }
+    if (url.endsWith("/drafts/d?format=raw")) return Response.json({ id: "d", message: { raw } });
+    throw new Error("unexpected request");
+  });
+  const h = await setup({ fetchImpl });
+  h.attachment.mockRestore();
+  h.read.mockRestore();
+  h.create.mockRestore();
+  const source = (await h.ctx.getAccount("other"))!;
+  const message = await h.adapter.getMessage(source, { accessToken: "fake" }, "m");
+  const handle = message.attachments[0]!.attachmentId;
+  expect(handle).toMatch(/^mb1\./);
+  downloadId = "new";
+  const request = { ...args, body_text: "review", attachments: [{ source_message_id: "other:m", attachment_id: handle }] };
+  expect(await h.call("create_draft", request)).toMatchObject({ draft_id: "d" });
+  expect(fetchImpl.mock.calls.map(([url]) => url.split("/me/")[1])).toEqual([
+    "messages/m?format=full", "messages/m?format=full", "messages/m/attachments/new", "drafts", "drafts/d?format=raw",
+  ]);
+  const d = await h.adapter.getDraft(owner, { accessToken: "fake" }, "d");
+  expect(d.attachments).toMatchObject([{ filename: "example.txt", sizeBytes: 3 }]);
+  const wrong = { ...request, attachments: [{ source_message_id: "a:m", attachment_id: handle }] };
+  expect((await h.call("create_draft", wrong)).error).toBe("not_found");
 });
