@@ -10,6 +10,7 @@
  *
  * Nothing is logged except fixed messages and counters: no error objects, URLs, tokens or mail content.
  */
+import { authentication, requiredScopes, scopes, type AuthEnv } from "./auth.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { adapterFor as defaultAdapterFor } from "./adapters/index.js";
@@ -36,7 +37,7 @@ import type { AttachmentToolOptions } from "./tools/attachment.js";
 export type AppStore = Pick<
   Store,
   | "writes"
-  | "userForToken"
+  | "grantForToken" | "identities"
   | "listAccounts"
   | "getAccount"
   | "getEncryptedCredentials"
@@ -66,12 +67,13 @@ export type AppConfig = Pick<
   | "S3_ACCESS_KEY"
   | "S3_SECRET_KEY"
   | "S3_FORCE_PATH_STYLE"
-> & Partial<Pick<Config, "IMAP_ENABLED">>;
+> & AuthEnv & Partial<Pick<Config, "IMAP_ENABLED">>;
 
 export interface AppDeps {
   approvalChannel?: ApprovalChannel;
   telegramWebhook?: TelegramApproval["webhook"];
   config: AppConfig;
+  issuerFetch?: typeof fetch;
   store: AppStore;
   redis: RedisLike;
   masterKey: Buffer;
@@ -157,7 +159,9 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
       : { attachments: { ...deps.tools?.attachments, ...(link === undefined ? {} : { link }) } }),
   };
 
+  const auth = authentication(deps.config, deps.store, deps.issuerFetch);
   const oauth = createOAuthService({
+    auth,
     config: deps.config,
     store: deps.store,
     redis: deps.redis,
@@ -184,15 +188,19 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
   }
 
   async function handleMcp(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    // TODO(P3): replace static bearer tokens with OAuth 2.1 (MCP authorization spec).
-    const auth = req.headers.authorization ?? "";
-    const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-    const userId = bearer ? await deps.store.userForToken(bearer) : null;
-    if (!userId) {
-      res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end();
+    const token = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
+    const grant = token && await auth.authenticate(token);
+    if (!grant) return void res.writeHead(401, { "WWW-Authenticate": auth.challenge }).end();
+    if (grant === "forbidden") return void res.writeHead(403).end();
+    const body = req.method === "POST" ? await readJson(req) : undefined;
+    if (Array.isArray(body)) return void res.writeHead(400).end();
+    const required = requiredScopes(body);
+    if (required.some(s => !scopes.includes(s) || !grant.scopes.includes(s))) {
+      res.writeHead(403, { "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="' + required.join(" ") + '"',
+        "content-type":"application/json" }).end(JSON.stringify({ error:"insufficient_scope" }));
       return;
     }
-
+    const { userId } = grant;
     const server = createMailbridgeServer(contextFor(userId), toolDeps);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined }); // stateless
     res.on("close", () => {
@@ -200,7 +208,7 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
       void server.close();
     });
     await server.connect(transport);
-    await transport.handleRequest(req, res, req.method === "POST" ? await readJson(req) : undefined);
+    await transport.handleRequest(req, res, body);
   }
 
   const server = createServer((req, res) => {
@@ -216,6 +224,13 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
         deps.log.warn({}, "telegram webhook failed");
         if (!res.headersSent) res.writeHead(500).end();
       });
+      return;
+    }
+    if (auth.policy && ["/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"].includes(url.pathname)) {
+      res.writeHead(200, {"content-type":"application/json"}).end(JSON.stringify({
+        resource: auth.policy.resource, authorization_servers:[auth.policy.issuer], scopes_supported:scopes,
+        bearer_methods_supported:["header"],
+      }));
       return;
     }
     if (url.pathname === "/healthz") {

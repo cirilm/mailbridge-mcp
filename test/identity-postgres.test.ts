@@ -33,18 +33,18 @@ describe.skipIf(!bin)("identity upgrade from populated 005", () => {
     }
   });
 
-  it("preserves private unlinked users and grants only full access through the legacy interface", async () => {
+  it("preserves private unlinked users and returns partial grants", async () => {
     const pool = database();
     const tokens = new Store(pool);
     expect((await pool.query("SELECT FROM schema_migrations WHERE name LIKE '006%'")).rowCount).toBe(1);
     expect((await pool.query("SELECT FROM identities WHERE user_id='legacy'")).rowCount).toBe(0);
     expect((await pool.query("SELECT scopes FROM mcp_tokens WHERE user_id='legacy'")).rows[0].scopes)
       .toEqual(["read","connect","draft","send"]);
-    expect(await tokens.userForToken(bearer)).toBe("legacy");
+    expect(await tokens.grantForToken(bearer)).toMatchObject({userId:"legacy"});
     await pool.query("UPDATE users SET disabled_at=now() WHERE user_id='legacy'");
-    expect(await tokens.userForToken(bearer)).toBeNull();
+    expect(await tokens.grantForToken(bearer)).toBeNull();
     await pool.query("UPDATE users SET disabled_at=NULL WHERE user_id='legacy'; UPDATE mcp_tokens SET scopes='{read}'");
-    expect(await tokens.userForToken(bearer)).toBeNull();
+    expect(await tokens.grantForToken(bearer)).toEqual({userId:"legacy", scopes:["read"]});
     await expect(pool.query("UPDATE mcp_tokens SET scopes='{bad}'")).rejects.toMatchObject({ code: "23514" });
   });
 
@@ -72,9 +72,9 @@ describe.skipIf(!bin)("identity upgrade from populated 005", () => {
     await pool.query("INSERT INTO mcp_tokens(token_hash,user_id,label) VALUES ($1,$2,'test')",
       [createHash("sha256").update(token).digest("hex"), user]);
     const tokens = new Store(pool);
-    expect(await tokens.userForToken(token)).toBe(user);
+    expect(await tokens.grantForToken(token)).toMatchObject({userId:user});
     await pool.query("UPDATE identities SET disabled_at=now() WHERE user_id=$1", [user]);
     expect(await store.resolve(google)).toBeNull();
-    expect(await tokens.userForToken(token)).toBeNull();
+    expect(await tokens.grantForToken(token)).toBeNull();
   });
 });

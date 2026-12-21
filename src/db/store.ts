@@ -1,4 +1,4 @@
-import { identityEnabled } from "./identity.js";
+import { IdentityStore, identityEnabled } from "./identity.js";
 import { accountQuery, attachProvision } from "./imap.js";
 import { createHash } from "node:crypto";
 import type pg from "pg";
@@ -29,21 +29,22 @@ export type ConnectOutcome = { kind: "rejected" } | { kind: "connected"; account
 
 /** All queries are scoped by user_id. Never add a lookup by account_id alone. */
 export class Store {
+  readonly identities: IdentityStore;
   readonly writes: WriteStore;
   constructor(private readonly pool: pg.Pool, private readonly imapEnabled = false) {
+    this.identities = new IdentityStore(pool);
     this.writes = new WriteStore(pool);
   }
 
-  /** The legacy user-only interface cannot safely represent partial grants. */
-  async userForToken(bearer: string): Promise<string | null> {
+  async grantForToken(bearer: string) {
     const hash = createHash("sha256").update(bearer).digest("hex");
-    const r = await this.pool.query<{ user_id: string }>(
-      `SELECT user_id FROM mcp_tokens JOIN users u USING(user_id) LEFT JOIN identities i USING(user_id)
-       WHERE token_hash = $1 AND revoked_at IS NULL AND u.disabled_at IS NULL AND i.disabled_at IS NULL
-         AND scopes @> ARRAY['read','connect','draft','send']`,
+    const r = await this.pool.query<{ user_id: string; scopes: string[] }>(
+      `SELECT user_id, scopes FROM mcp_tokens JOIN users u USING(user_id) LEFT JOIN identities i USING(user_id)
+       WHERE token_hash = $1 AND revoked_at IS NULL AND u.disabled_at IS NULL AND i.disabled_at IS NULL`,
       [hash],
     );
-    return r.rows[0]?.user_id ?? null;
+    const row = r.rows[0];
+    return row ? { userId: row.user_id, scopes: row.scopes } : null;
   }
 
   async listAccounts(userId: string): Promise<Account[]> {

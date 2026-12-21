@@ -21,8 +21,10 @@
     "grammy": "^1.48.0",
     "imapflow": "^2.15.1",
     "ioredis": "^6.2.0",
+    "jose": "6.3.1",
     "mailparser": "^3.15.6",
     "nodemailer": "^10.6.8",
+    "openid-client": "6.9.1",
     "pg": "^8.23.1",
     "pino": "^10.4.0",
     "zod": "^4.6.7"

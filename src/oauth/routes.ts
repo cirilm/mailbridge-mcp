@@ -32,7 +32,8 @@ const MAX_OTHER_PARAM_CHARS = 2048;
 export interface RouterDeps {
   onboarding: OAuthOnboarding;
   /** Bearer token -> user id, or null. */
-  authenticate(bearer: string): Promise<string | null>;
+  authenticate: import("../auth.js").Authenticate;
+  challenge?: string;
   log: { warn(fields: Record<string, unknown>, msg: string): void };
   /** Overall callback deadline (tests lower it). */
   callbackDeadlineMs?: number;
@@ -186,8 +187,15 @@ export async function handleOAuthRequest(deps: RouterDeps, req: IncomingMessage,
 async function handleStart(deps: RouterDeps, provider: OAuthProvider, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const auth = req.headers.authorization ?? "";
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  const userId = bearer ? await deps.authenticate(bearer) : null;
-  if (userId === null) throw new OAuthError("unauthorized");
+  const grant = bearer ? await deps.authenticate(bearer) : null;
+  if (!grant) {
+    if (!deps.challenge || deps.challenge === "Bearer") throw new OAuthError("unauthorized");
+    return sendJson(res, 401, { error: "unauthorized" }, { "WWW-Authenticate": deps.challenge });
+  }
+  if (grant === "forbidden") return sendJson(res, 403, { error: "forbidden" });
+  if (!grant.scopes.includes("connect")) return sendJson(res, 403, { error: "insufficient_scope" },
+    { "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="connect"' });
+  const { userId } = grant;
   const body = await startBody(req);
   const launchUrl = await deps.onboarding.start(userId, provider, body.tenant, body.consent);
   sendJson(res, 200, { launch_url: launchUrl, expires_in: 120 });

@@ -222,9 +222,9 @@ export class FakePg {
       return ok();
     }
 
-    if (sql.startsWith("SELECT user_id FROM mcp_tokens JOIN users")) {
+    if (sql.startsWith("SELECT user_id, scopes FROM mcp_tokens JOIN users")) {
       const user = this.tokens.get(String(p[0]));
-      return ok(user === undefined ? [] : [{ user_id: user }]);
+      return ok(user === undefined ? [] : [{ user_id: user, scopes: ["read","draft","send","connect"] }]);
     }
 
     if (sql === "SELECT * FROM accounts WHERE user_id = $1 ORDER BY is_default DESC, label") {
@@ -482,7 +482,7 @@ export async function serve(h: Harness, users: Record<string, string> = { "beare
     void handleOAuthRequest(
       {
         onboarding: h.onboarding,
-        authenticate: async (b) => users[b] ?? null,
+        authenticate: async (b) => users[b] ? { userId: users[b]!, scopes: ["connect"] } : null,
         log: { warn: (fields, msg) => h.logs.push({ fields, msg }) },
         ...extra,
       },

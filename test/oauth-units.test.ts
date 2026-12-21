@@ -301,6 +301,7 @@ describe("service wiring", () => {
     pg.seed({ account_id: "a1", user_id: "user-1", provider: "gmail", address: "a@example.test", credentials: encryptCredentials(MASTER_KEY, "a1", { accessToken: "legacy" }) });
     const warn = vi.fn();
     const svc = createOAuthService({
+      auth: { authenticate: async () => null, challenge: "Bearer", policy: undefined },
       config: { ...config, PUBLIC_URL: "http://mail.example.test/app" },
       store: Object.assign(pg.store(), {}),
       redis: new FakeRedis(),

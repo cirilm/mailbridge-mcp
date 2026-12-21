@@ -16,13 +16,14 @@ export interface OAuthServiceDeps {
   >;
   store: Pick<
     Store,
-    | "userForToken"
+    | "grantForToken" | "identities"
     | "connectOAuthAccount"
     | "getAccount"
     | "getEncryptedCredentials"
     | "replaceCredentials"
     | "markReauthRequired"
   >;
+  auth: ReturnType<typeof import("../auth.js").authentication>;
   redis: RedisLike;
   masterKey: Buffer;
   log: { warn(fields: Record<string, unknown>, msg: string): void };
@@ -76,7 +77,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
     credentials,
     async handle(req, res) {
       if (onboarding === undefined) return false;
-      return handleOAuthRequest({ onboarding, authenticate: (b) => deps.store.userForToken(b), log: deps.log }, req, res);
+      return handleOAuthRequest({ onboarding, ...deps.auth, log: deps.log }, req, res);
     },
   };
 }
