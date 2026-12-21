@@ -54,7 +54,7 @@ Each `/mcp` request authenticates a bearer token, creates one MCP server through
 
 ## OAuth onboarding and refresh
 
-Own-mailbox onboarding for Gmail and Microsoft 365 (`src/oauth`): `POST /oauth/{provider}/start` (bearer-authenticated) stores a two-minute single-use ticket in Redis and returns a launch URL; the launch route sets a random browser-binding cookie (only its hash is stored) and redirects to the provider with PKCE and a ten-minute single-use state; the callback checks state, binding and issuer, exchanges the code, requires the read-only scopes (`gmail.readonly`; `Mail.Read` and `User.Read`) and a refresh token, reads the identity from the provider's API (ID tokens are never trusted) and stores the account in one transaction scoped to the user. A reconnect is accepted only for the same provider, mailbox type `own` and the same immutable provider subject. Microsoft requires an explicit tenant GUID.
+Own-mailbox onboarding for Gmail and Microsoft 365 (`src/oauth`): `POST /oauth/{provider}/start` (bearer-authenticated) stores a two-minute single-use ticket in Redis and returns a launch URL; the launch route sets a random browser-binding cookie (only its hash is stored) and redirects to the provider with PKCE and a ten-minute single-use state; the callback checks state, binding and issuer, exchanges the code, requires the [scopes for the selected access](../README.md#write-consent) and a refresh token, reads the identity from the provider's API (ID tokens are never trusted) and stores the account in one transaction scoped to the user. A reconnect is accepted only for the same provider, mailbox type `own` and the same immutable provider subject. Microsoft requires an explicit tenant GUID.
 
 `CredentialService.credentialsFor` is the only place refresh tokens are used:
 
@@ -72,13 +72,13 @@ Automated tests use synthetic provider responses. See [live verification status]
 | --- | --- |
 | 1 | Client calls `create_draft` |
 | 2–3 | Service resolves attachments, checks recipient rules, size and rate limits |
-| 4 | Adapter saves the draft in the real mailbox (Graph draft, Gmail draft, IMAP APPEND to Drafts) |
+| 4 | Adapter saves the draft in the real mailbox (Graph or Gmail draft) |
 | 5 | Client gets `draft_id`. **`draft_only` accounts stop here**: the user sends from their own mail app |
 | 6 | On `confirm` accounts the client calls `send_draft` |
 | 7 | Telegram message to the owner: account, recipients, subject, attachments, Approve / Reject |
 | 8 | Approve consumes a [pending intent](approval-foundation.md) bound to owner, account, draft and hash within ten minutes of creation |
-| 9 | Re-read and verify the snapshot before claiming a single send (Graph snapshot and changeKey, Gmail or SMTP approved MIME) |
-| 10–11 | Audit row with recipient and attachment hashes; client gets the sent status |
+| 9 | Re-read and verify the snapshot before claiming a single send (Graph snapshot and changeKey, Gmail approved MIME) |
+| 10–11 | Audit row with recipient and attachment hashes. The client receives only pending status at step 6. The channel finalizes the outcome. |
 
 ## Credentials
 

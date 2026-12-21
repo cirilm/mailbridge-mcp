@@ -9,3 +9,13 @@ Apply 002 after 001 before starting the updated service. Existing accounts have 
 - Claim approved → sending with a conditional update and commit before provider I/O. Only the winner submits once. Record sent, definitive failed, or unknown. Recover abandoned sending as unknown. Never retry unknown. Account deletion is blocked while any intent is sending or unknown. Finalize the mapped message idempotently and set outcome and finalized_at together. For unknown, use the failed UI outcome with uncertainty-safe wording and retain unknown in the database.
 
 Run `psql -X -f test/approval-migration.sql` against an empty disposable PostgreSQL database to check upgrade and constraints.
+
+## Core integration and recovery
+
+Pass the channel as `createMailbridgeApp({ ...deps, approvalChannel })`. Register the returned `app.decisionSink` with the private callback handler. Without a channel the sink is absent and approval requests fail closed. The transport must persist the exact delivery before resolving `requestApproval` and implement idempotent finalization. Approval IDs are 32 random bytes represented by 64 lowercase hex characters. A transport can losslessly encode those bytes as base64url to fit callback limits.
+
+The application runs recovery at listen time and once a minute while the channel is configured. It expires pending and approved intents, marks submissions abandoned for five minutes as unknown, removes old counters and retries outstanding UI finalizations. Recovery never sends mail. An unknown intent has no automatic resolution. Its failed UI wording must leave open the possibility of delivery.
+
+Gmail [draft submission](https://developers.google.com/workspace/gmail/api/guides/drafts) includes both the draft ID and the exact reviewed raw MIME. For Graph the service verifies the complete reread, commits the claim, then checks the draft ID, draft flag and changeKey immediately before the [send action](https://learn.microsoft.com/en-us/graph/api/message-send?view=graph-rest-1.0). Another client can still edit the draft between that GET and POST. Avoid concurrent editing while approving Graph drafts. A Graph acceptance acknowledges submission, not final delivery.
+
+For the opt-in PostgreSQL tests, set `MAILBRIDGE_TEST_PG_BIN` to a directory containing local PostgreSQL server and client binaries and run `npm test` as a non-root user. The tests initialize a disposable cluster with TCP disabled, run the migration checks and concurrent decision tests, then stop and remove the cluster. They never use the application's database settings.

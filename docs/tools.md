@@ -9,7 +9,7 @@ IDs are normalized: `message_id` = `<account_id>:<provider_id>`, so a message ca
 | `get_message` | Full normalized message | `message_id`, `body_format` (text / html / both), `max_body_chars` | P0 |
 | `get_attachment` | Attachment content | `message_id`, `attachment_id`, `mode` (text / link / base64), `max_bytes` | P0 |
 | `create_draft` | New, reply or forward draft in the real mailbox | `account_id`, `to`, `cc`, `bcc`, `subject`, `body_text`, `body_html`, `attachments`, `reply_to_message_id`, `forward_message_id` | P1 |
-| `send_draft` | Send a draft after Telegram approval; `confirm` accounts only | `account_id`, `draft_id` | P1 |
+| `send_draft` | Send a draft after Telegram approval; `confirm` accounts only | `account_id`, `draft_id`, optional `idempotency_key` | P1 |
 
 There is no one-step send tool. Every send is a draft first.
 
@@ -119,13 +119,23 @@ Each read whose arguments are valid writes an audit row with the tool name, the 
 
 `message_id`, `thread_id`, `account_id`, `folder`, `from`, `to[]`, `cc[]`, `date` (ISO 8601 UTC), `subject`, `snippet`, `has_attachment`, `body_text?`, `body_html?` (see `body_format`), `attachments[]` (`attachment_id`, `filename`, `mime_type`, `size_bytes`, `is_inline`), `flags` (read, flagged), `untrusted: true`.
 
+## Writing mail
+
+Writes require a separate [per-account consent](../README.md#write-consent) and an own Gmail or Microsoft 365 mailbox. Both tools check the current grant and status again after refreshing credentials. Recipient allow and deny rules apply to every address, including Cc and Bcc.
+
+- `create_draft` returns `draft_id`, `account_id` and `send_policy`. Omit `account_id` to use the default. Use a single reply or forward reference from that same mailbox. Gmail replies require a valid source Message-ID and thread. Gmail forwards quote the original plain text and require explicit source references for files. Graph uses its native reply and forward draft actions. If draft creation succeeds at the provider but verification or the response fails, check Drafts before trying again.
+- Supply each recipient as `{ email, name? }`. Limits are 50 recipients total, 512 subject characters, 200,000 characters per body, 10 files and 2,000,000 decoded file bytes in total. Encoded request and response limits can be stricter. Ambiguous address lists, control characters in headers, sender overrides and unverified attachments are rejected.
+- `send_draft` requires `confirm`, both write grants, a configured channel and a bound owner. Its only success response is `{ status: "pending", expires_at: <Unix milliseconds> }`. An optional 1–256 character printable ASCII key without spaces deduplicates retries of the same pending draft and content. Use a new key after expiry or rejection. An unchanged pending request without a key is also deduplicated.
+- Approval expires in ten minutes. Review the draft, including Bcc and attachments, in the mailbox before approving. The notification lists To and Cc addresses, Bcc count, subject and filenames. It omits bodies and Bcc addresses. Only the exact recorded private message can authorize the send. Changed drafts need fresh approval. A send of uncertain outcome remains blocked even with a different key. Check Sent and the provider before taking further action.
+- Per minute, the user/account limits are 30/15 draft requests, 20/10 review reads and 10/5 new approvals. A user can have at most five pending or approved drafts across all accounts. The [approval notes](approval-foundation.md) cover recovery and the Graph concurrency limitation.
+
 ## Attachment input
 
 One of:
 
 - `{ filename, mime_type, content_base64 }` — small files only
-- `{ file_ref }` — a file already in the file store
-- `{ source_message_id, attachment_id }` — reuse an attachment without passing bytes through the model. P1 must authorize the source mailbox and resolve the opaque ID through its read adapter.
+- `{ file_ref }` — unsupported until a file store contract is defined
+- `{ source_message_id, attachment_id }` — reuse an attachment without passing bytes through the model. The source can be another owned mailbox. Its read adapter resolves the opaque handle against the supplied message, including Gmail `mb1` handles.
 
 ## Errors
 

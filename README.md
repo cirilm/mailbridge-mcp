@@ -78,7 +78,7 @@ INSERT INTO mcp_tokens(token_hash, user_id, label) VALUES ('<the hash>', 'user-1
 
 ### Connect a mailbox (local onboarding)
 
-Onboarding connects the caller's **own** mailbox, read-only. It is a three-step flow on this server: an authenticated
+Onboarding connects the caller's **own** mailbox, read-only by default. It is a three-step flow on this server: an authenticated
 `POST /oauth/{gmail|m365}/start` returns a one-time launch URL, the browser opens it (it sets a binding cookie and
 redirects to the provider), and the provider returns to `/oauth/{gmail|m365}/callback`. Use the same browser for the
 launch URL and the whole consent. The binding cookie is `Secure`: use Chrome or Firefox for `http://localhost` runs;
@@ -111,14 +111,21 @@ chat, tickets, shared notes or logs, do not redirect it to a file, and do not ru
 provider has redirected you back, the page says "Mailbox connected" and the callback URL (it carries a one-time code) is
 spent and should not be shared either. A failed or expired attempt only needs a new `start`.
 
-Connecting the same address again reconnects the existing account: id, label, send policy and recipient rules stay, only
-the credentials and status are replaced. New accounts are `draft_only`. Verify with the `list_accounts` tool; a mailbox
+Connecting the same address again reconnects the existing account: id, label, send policy and recipient rules stay, the
+credentials, status and verified grants are replaced. New accounts are `draft_only`. Verify with the `list_accounts` tool; a mailbox
 whose refresh token was rejected shows `status: "reauth_required"` and is reconnected the same way.
+
+### Write consent
+
+Apply migration 002 first. Connect the mailbox normally, then repeat the authenticated `POST /oauth/{provider}/start` with the existing `account_id` and `write_access` set to `"draft"` or `"send"` in the JSON body. Include the same tenant GUID for Microsoft. Complete the new browser consent with the same mailbox. A normal read-only reconnect clears both write grants.
+
+Gmail adds `gmail.compose`, which also permits sending at Google. MailBridge grants local send access only when explicitly requested. Microsoft requests `Mail.ReadWrite` in place of `Mail.Read` and adds `Mail.Send` for sending. The callback verifies granted scopes and immutable mailbox identity. Refresh can only reduce write access. Missing scope evidence on refresh clears write grants.
+
+The operator controls `accounts.send_policy` separately. OAuth and MCP never switch it to `confirm`. Sending also requires a private owner binding and an injected approval channel. See [write tool behavior](docs/tools.md#writing-mail) and [approval integration](docs/approval-foundation.md).
 
 ### OAuth apps
 
-You need your own provider apps; MailBridge never ships shared credentials. Onboarding asks for **read-only** scopes
-only, which is all the current tools use.
+You need your own provider apps; MailBridge never ships shared credentials. Initial onboarding asks for **read-only** scopes.
 
 - **Microsoft 365:** register an app in Microsoft Entra ID with a **Web** redirect URI `<PUBLIC_URL>/oauth/m365/callback`
   and a client secret. Delegated permissions: `Mail.Read`, `User.Read`, `offline_access`. Tenants can require admin
@@ -176,7 +183,7 @@ bucket: treat the bucket with the same care as the mailbox.
 
 - Microsoft Graph can list a larger attachment size in `get_message` than the decoded file size.
   Use `get_attachment.size_bytes` for the actual file size.
-- Read-only: no drafts, no sending, no write scope is requested. Growing into P1 needs new consents.
+- Draft and send tests use simulated providers. Graph has a residual edit race between final version check and submission.
 - One own mailbox per onboarding; no shared mailboxes through onboarding, IMAP has no read path.
 - Static bearer tokens (no OAuth 2.1 for MCP clients yet) and no token-management CLI.
 - Google refresh tokens in *Testing* status expire after seven days; tenants can revoke or restrict consent at any time.

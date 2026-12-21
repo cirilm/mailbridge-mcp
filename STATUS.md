@@ -7,7 +7,7 @@ refresh for Gmail and Microsoft 365, `search_messages`, `get_message` and `get_a
 Local verification passed with PostgreSQL, Valkey and an HTTPS S3-compatible bucket using synthetic mail.
 **The Gmail and Microsoft 365 read paths passed live checks on 21 December 2026**, including repeat
 attachment downloads. Search edge cases, reconnect and revocation still need live checks.
-No provider can create a draft or send a message. MailBridge is not ready for production.
+Gmail and Graph draft creation and approval-gated sending have synthetic provider coverage only. MailBridge is not ready for production.
 
 ## What works in the code
 
@@ -17,7 +17,7 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
   MCP server with `createMailbridgeServer`. Start-up errors are sanitized (they name settings, never values) and no
   error object is logged.
 - **OAuth onboarding** ([src/oauth](src/oauth)): `POST /oauth/{gmail|m365}/start` (bearer), one-time launch URL, binding
-  cookie, PKCE, callback, identity from provider APIs, own mailbox only, **read-only scopes** (`gmail.readonly`; `Mail.Read`,
+  cookie, PKCE, callback, identity from provider APIs, own mailbox only, **read-only by default** (`gmail.readonly`; `Mail.Read`,
   `User.Read`, `offline_access`), Microsoft tenant GUID required. A reconnect keeps the account and is accepted only for
   the same provider, own mailbox and immutable subject.
 - **Token refresh** ([refresh.ts](src/oauth/refresh.ts)): Redis lock, compare-and-swap persistence before use, `invalid_grant`
@@ -33,7 +33,7 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
 - The [tool registry](src/tools/index.ts) defines six tools. `list_accounts` needs no provider.
   `search_messages` and `get_message` ([read tools](src/tools/read.ts)) read through the
   [shared read contract](src/adapters/read.ts). [`get_attachment`](src/tools/attachment.ts) returns bounded text,
-  base64, or (when enabled) a presigned link. `create_draft` and `send_draft` are not usable yet (see Open work).
+  base64, or (when enabled) a presigned link. [Write tools](docs/tools.md#writing-mail) require separate mailbox consent.
   Behavior is described in [docs/tools.md](docs/tools.md#reading-mail).
 - **Gmail** ([adapter](src/adapters/gmail.ts)): REST over `fetch` with the stored access token. Search lists message
   IDs, then fetches metadata for each (at most 5 requests at a time). `get_message` reads `format=full` and returns
@@ -55,7 +55,7 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
 - Read errors are fixed codes with fixed messages (HTTP 403 is `provider_error`, 401 is `auth_expired`). Reads are
   scoped to the current user's accounts, are audited, and are withheld when the audit write fails.
 - [Send policy](src/policy/sendPolicy.ts) includes draft-only restrictions, recipient checks and approval
-  validation. Sending remains disabled.
+  validation. Sending requires a configured approval channel and a bound owner.
 
 ## Limits of the read path
 
@@ -77,8 +77,7 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
 - **Link mode storage lifecycle is the operator's job.** The link expires after at most 900 seconds; the uploaded object
   does not. Without a bucket lifecycle rule expiring the `attachments/` prefix, uploaded contents persist after the link
   expires. The bucket must also be private (public access blocked) and the key limited to write and read on that prefix.
-- Onboarding connects own mailboxes only, read-only: no shared mailboxes (Microsoft `Mail.Read.Shared` is not requested),
-  and no write scope until drafts and sending (P1) are built, which needs a new consent per mailbox.
+- Onboarding connects own mailboxes only. Each mailbox requires [new consent](README.md#write-consent) for writes.
 - IMAP has no read path and returns `not_implemented`.
 - **Automated tests simulate provider responses.** Live checks covered ordinary pagination. Gmail date
   boundaries and Microsoft Graph `$search` ranking and pagination still need live checks.
@@ -90,8 +89,8 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
 | Onboarding | Operators provision MCP tokens in SQL. Consent and forced refresh passed live for both providers. | Verify reconnect and revocation with each provider. |
 | Search and retrieval | Gmail search metadata is heuristic (see above). IMAP has no read path. Gmail shared mailboxes are not supported. | Confirm the heuristics live, then add IMAP and shared Gmail access. |
 | Attachments | Local HTTPS storage passed. Link expiry was observed. Automatic object expiry was not observed. | Verify lifecycle deletion and prefix-specific permissions on the intended storage service. |
-| Drafts | `create_draft` accepts attachments but omits them from the adapter input. | Pass attachments through or reject unsupported inputs explicitly before enabling drafts. |
-| Sending | Telegram approval is an [interface](src/telegram/approval.ts) only. | Implement single-use approval, recheck draft contents and enforce rate limits before sending. |
+| Drafts | Inline and owned source files only. | Verify provider-specific MIME and threading behavior live. |
+| Sending | Graph can change between final version check and send. | Verify end-to-end approval and delivery in isolated test mailboxes. |
 | Local setup | The migration and development scripts read the process environment, not `.env`. The README loads it with `tsx --env-file=.env`. | Add it to the npm scripts. |
 
 ## Next milestone
