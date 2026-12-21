@@ -152,14 +152,24 @@ export function createUpdateHandler(deps: UpdateHandlerDeps): (update: unknown) 
   }
 
   /**
-   * Moves an expired pending intent to `expired` with one conditional update and returns the intent's status as
-   * the database has it now: `expired` when this call or another writer closed it, or whatever else it became.
+   * Moves an expired pending intent to `expired` and returns the intent's status as the database has it now:
+   * `expired` when this call or another writer closed it, or whatever else it became.
+   *
+   * One statement does both the conditional update and its `send_draft`/`expired` audit row, the same way the
+   * core's own expiry does. Only the writer whose update matches (the row is still pending and due) gets a row
+   * back, so exactly one audit row exists however many presses and core sweeps race for the same intent.
    */
   async function expireIfDue(approvalId: string, userId: string): Promise<string | undefined> {
     const moved = await deps.pool.query<{ status: string }>(
-      `UPDATE send_intents SET status = 'expired'
-       WHERE approval_id = $1 AND user_id = $2 AND status = 'pending' AND expires_at <= clock_timestamp()
-       RETURNING status`,
+      `WITH moved AS (
+         UPDATE send_intents SET status = 'expired'
+         WHERE approval_id = $1 AND user_id = $2 AND status = 'pending' AND expires_at <= clock_timestamp()
+         RETURNING user_id, account_id, status
+       ), audit AS (
+         INSERT INTO audit_log (user_id, account_id, tool, result)
+         SELECT user_id, account_id, 'send_draft', 'expired' FROM moved
+       )
+       SELECT status FROM moved`,
       [approvalId, userId],
     );
     if (moved.rows[0] !== undefined) return moved.rows[0].status;

@@ -8,14 +8,4 @@ Apply 002 after 001 before starting the updated service. Existing accounts have 
 - Send only To/Cc in `recipients` and a Bcc count. Record the returned Telegram message in `telegram_deliveries`. The channel must verify a private chat and match the approval ID, sender, chat and exact callback message against the delivery and current binding. Pass the observed `telegramUserId`, `chatId` and `messageId` with `approvalId` to the sink. The sink must independently recheck all four values, owner and current private chat binding in the transaction that conditionally transitions a live pending row. Reject missing or mismatched deliveries.
 - Claim approved → sending with a conditional update and commit before provider I/O. Only the winner submits once. Record sent, definitive failed, or unknown. Recover abandoned sending as unknown. Never retry unknown. Account deletion is blocked while any intent is sending or unknown. Finalize the mapped message idempotently and set outcome and finalized_at together. For unknown, use the failed UI outcome with uncertainty-safe wording and retain unknown in the database.
 
-Telegram module concurrency (`src/telegram`):
-
-- A binding whose update hits the unique Telegram ID constraint runs under a savepoint, so the losing code is still spent.
-- `requestApproval` serializes per approval across replicas with `pg_advisory_xact_lock` taken in a transaction on one dedicated connection that carries every statement of the request. Delivery and intent are rechecked under the lock before the single bounded Telegram call. Waiters stop after three transport timeouts with the `timeout` error.
-- Messages are edited only to close them; no interim "decision received" edit, which could overwrite a final result.
-- An expired pending callback closes the intent with a conditional `pending → expired` update and finalizes from the status the database then reports.
-- The webhook slot stays taken until a slow decision settles; the callback is still answered once.
-
 Run `psql -X -f test/approval-migration.sql` against an empty disposable PostgreSQL database to check upgrade and constraints.
-
-Run the opt-in real-PostgreSQL Telegram concurrency tests with `test/with-private-postgres.sh`. It starts a throwaway cluster on a private Unix socket with synthetic data and removes it afterwards.

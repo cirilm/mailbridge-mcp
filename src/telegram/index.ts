@@ -2,7 +2,7 @@
  * P1 Telegram approval module: the owner's private binding, the approval prompt with Approve and Reject
  * buttons, bounded webhook handling and finalization. The caller injects the PostgreSQL pool, the Bot API
  * transport and the `ApprovalDecisionSink`; this module installs no webhook, polls nothing, holds no bot
- * token and sends nothing by itself. See docs/approval-foundation.md for the contracts it implements.
+ * token and sends nothing by itself. See docs/approval-foundation.md and docs/telegram.md for the contracts it implements.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ApprovalChannel, ApprovalDecisionSink, TelegramBindingService } from "./approval.js";

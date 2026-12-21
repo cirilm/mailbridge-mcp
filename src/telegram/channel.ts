@@ -34,8 +34,15 @@ export interface Delivery {
   messageId: string;
 }
 
-/** The slice of a pooled connection the delivery uses. */
+/** The slice of a pooled connection the claim transaction uses. */
 type Db = pg.PoolClient;
+
+/** What the sender needs once it holds the claim. */
+interface Claim {
+  chatId: string;
+  telegramUserId: string;
+  expiresAt: number;
+}
 
 /**
  * The Telegram side of an approval, shared by the channel and the update handler: send the prompt and record the
@@ -67,11 +74,17 @@ export class DeliveryUi {
   }
 
   /**
-   * One prompt per approval, across callers and replicas. The work runs in a transaction that holds a PostgreSQL
-   * advisory lock on the approval, and every statement of it uses that one connection, so waiting callers can
-   * never starve the lock holder of a pooled connection. Under the lock the delivery and the intent are read
-   * again before the single, bounded Telegram call. Waiters give up after a bounded time instead of queueing
-   * forever.
+   * One prompt per approval, across callers and replicas, with no connection or lock held over the network.
+   *
+   * 1. A short transaction rechecks the intent and the owner's binding under row locks and inserts the approval's
+   *    row in `telegram_prompt_claims` (`ON CONFLICT DO NOTHING RETURNING`). It commits before Telegram is called.
+   * 2. Only the caller that inserted the claim sends, once, bounded, outside any transaction.
+   * 3. The returned message is then recorded in `telegram_deliveries`.
+   *
+   * A duplicate request finds the recorded delivery and returns, or, while the claim holder has not recorded one,
+   * is refused with `not_pending`. A claim is never released, not even after a timeout: the message may exist, and
+   * a second prompt would leave two live sets of buttons. A message that turns up late, after the bounded wait,
+   * is neutralized and gets no delivery row, so its buttons can never be honoured.
    */
   async request(req: Parameters<ApprovalChannel["requestApproval"]>[0]): Promise<void> {
     if (
@@ -93,31 +106,8 @@ export class DeliveryUi {
     ) {
       throw new TelegramApprovalError("invalid_request");
     }
-
-    // The holder spends at most a send, a recording and a button removal; waiters may wait for that long.
-    const waitMs = this.timeoutMs * 3;
-    const db = await this.connect(waitMs);
-    let open = false;
-    let broken = false;
-    try {
-      await db.query("BEGIN");
-      open = true;
-      await db.query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)", [`${waitMs}ms`]);
-      await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`mailbridge:telegram-approval:${req.approvalId}`]);
-      await this.requestLocked(db, req, () => db.query("COMMIT").then(() => void (open = false)));
-    } catch (error) {
-      throw failure(error);
-    } finally {
-      if (open) {
-        try {
-          await db.query("ROLLBACK");
-        } catch {
-          broken = true;
-        }
-      }
-      // A connection that could not be rolled back is destroyed rather than returned to the pool with a lock.
-      db.release(broken ? true : undefined);
-    }
+    const claim = await this.claim(req);
+    if (claim !== undefined) await this.deliver(req, claim);
   }
 
   /** A pooled connection, waiting at most `ms`. A connection that arrives after that is released again. */
@@ -131,38 +121,81 @@ export class DeliveryUi {
     }
   }
 
-  private async requestLocked(db: Db, req: Parameters<ApprovalChannel["requestApproval"]>[0], commit: () => Promise<void>): Promise<void> {
-    const found = await db.query<IntentRow>(
-      `SELECT s.status, s.draft_id, (s.expires_at > clock_timestamp()) AS live,
-              (extract(epoch FROM s.expires_at) * 1000)::bigint AS expires_ms,
-              u.telegram_user_id, u.telegram_chat
-       FROM send_intents s JOIN users u ON u.user_id = s.user_id
-       WHERE s.approval_id = $1 AND s.user_id = $2`,
-      [req.approvalId, req.userId],
-    );
-    const intent = found.rows[0];
-    if (intent === undefined || intent.status !== "pending" || !intent.live || intent.draft_id !== req.draftId) {
-      throw new TelegramApprovalError("not_pending");
-    }
-    const chatId = intent.telegram_chat;
-    if (
-      intent.telegram_user_id === null ||
-      chatId === null ||
-      intent.telegram_user_id !== chatId ||
-      !TELEGRAM_ID.test(chatId)
-    ) {
-      throw new TelegramApprovalError("not_bound");
-    }
-
-    // Idempotent: one prompt per approval, so a retried request never produces a second set of buttons.
-    if (await this.hasDelivery(db, req.approvalId)) return;
-
-    const expiresAt = Number(intent.expires_ms);
-    let sent: { chatId: string; messageId: string };
+  /**
+   * Step 1. Resolves with what the sender needs when this call took the claim, or undefined when a delivery is
+   * already recorded. The transaction is short: lock and statement timeouts bound every statement, and the
+   * connection goes back to the pool before Telegram is called.
+   */
+  private async claim(req: Parameters<ApprovalChannel["requestApproval"]>[0]): Promise<Claim | undefined> {
+    const db = await this.connect(this.timeoutMs);
+    let open = false;
+    let broken = false;
     try {
-      sent = await bounded(
+      await db.query("BEGIN");
+      open = true;
+      await db.query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)", [`${this.timeoutMs}ms`]);
+      // Shared row locks keep the intent and the binding from changing until the claim is committed.
+      const found = await db.query<IntentRow>(
+        `SELECT s.status, s.draft_id, (s.expires_at > clock_timestamp()) AS live,
+                (extract(epoch FROM s.expires_at) * 1000)::bigint AS expires_ms,
+                u.telegram_user_id, u.telegram_chat
+         FROM send_intents s JOIN users u ON u.user_id = s.user_id
+         WHERE s.approval_id = $1 AND s.user_id = $2
+         FOR SHARE OF s, u`,
+        [req.approvalId, req.userId],
+      );
+      const intent = found.rows[0];
+      if (intent === undefined || intent.status !== "pending" || !intent.live || intent.draft_id !== req.draftId) {
+        throw new TelegramApprovalError("not_pending");
+      }
+      const chatId = intent.telegram_chat;
+      if (
+        intent.telegram_user_id === null ||
+        chatId === null ||
+        intent.telegram_user_id !== chatId ||
+        !TELEGRAM_ID.test(chatId)
+      ) {
+        throw new TelegramApprovalError("not_bound");
+      }
+
+      // Idempotent: a prompt that is already recorded is the answer.
+      if (await this.hasDelivery(db, req.approvalId)) return undefined;
+      const claimed = await db.query(
+        `INSERT INTO telegram_prompt_claims (approval_id, user_id)
+         VALUES ($1, $2)
+         ON CONFLICT (approval_id) DO NOTHING
+         RETURNING approval_id`,
+        [req.approvalId, req.userId],
+      );
+      if (claimed.rows.length === 0) {
+        // Another caller holds the claim. It may have recorded its delivery since the check above.
+        if (await this.hasDelivery(db, req.approvalId)) return undefined;
+        throw new TelegramApprovalError("not_pending");
+      }
+      await db.query("COMMIT");
+      open = false;
+      return { chatId, telegramUserId: intent.telegram_user_id, expiresAt: Number(intent.expires_ms) };
+    } catch (error) {
+      throw failure(error);
+    } finally {
+      if (open) {
+        try {
+          await db.query("ROLLBACK");
+        } catch {
+          broken = true;
+        }
+      }
+      // A connection that could not be rolled back is destroyed rather than returned to the pool mid-transaction.
+      db.release(broken ? true : undefined);
+    }
+  }
+
+  /** Steps 2 and 3. Holds no connection while Telegram is called. */
+  private async deliver(req: Parameters<ApprovalChannel["requestApproval"]>[0], claim: Claim): Promise<void> {
+    const sending = new Promise<{ chatId: string; messageId: string }>((resolve) =>
+      resolve(
         this.transport.sendMessage({
-          chatId,
+          chatId: claim.chatId,
           text: approvalText({
             approvalId: req.approvalId,
             accountLabel: req.accountLabel,
@@ -171,7 +204,7 @@ export class DeliveryUi {
             bccCount: req.bccCount,
             subject: req.subject,
             attachmentNames: req.attachmentNames,
-            expiresAt,
+            expiresAt: claim.expiresAt,
           }),
           buttons: [
             [
@@ -180,26 +213,33 @@ export class DeliveryUi {
             ],
           ],
         }),
-        this.timeoutMs,
-      );
+      ),
+    );
+    let sent: { chatId: string; messageId: string };
+    try {
+      sent = await bounded(sending, this.timeoutMs);
     } catch {
+      // A send that outlives the bound may still complete. Its message has no delivery row, so take its buttons away.
+      sending.then((late) => this.neutralizeLate(late), () => undefined);
       throw new TelegramApprovalError("transport_failed");
     }
     const placed = { chatId: sent.chatId, messageId: sent.messageId };
-    if (sent.chatId !== chatId || !TELEGRAM_ID.test(sent.messageId)) {
+    if (sent.chatId !== claim.chatId || !TELEGRAM_ID.test(sent.messageId)) {
       await this.edit(placed, staleText());
       throw new TelegramApprovalError("transport_failed");
     }
 
     try {
-      const recorded = await db.query(
-        `INSERT INTO telegram_deliveries (approval_id, user_id, telegram_user_id, chat_id, message_id)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (approval_id) DO NOTHING
-         RETURNING approval_id`,
-        [req.approvalId, req.userId, intent.telegram_user_id, chatId, sent.messageId],
+      const recorded = await bounded(
+        this.pool.query(
+          `INSERT INTO telegram_deliveries (approval_id, user_id, telegram_user_id, chat_id, message_id)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (approval_id) DO NOTHING
+           RETURNING approval_id`,
+          [req.approvalId, req.userId, claim.telegramUserId, claim.chatId, sent.messageId],
+        ),
+        this.timeoutMs,
       );
-      await commit();
       // Another writer recorded a delivery first: ours is a stray message whose buttons can never be honoured.
       if (recorded.rows.length === 0) await this.edit(placed, staleText());
     } catch {
@@ -207,6 +247,20 @@ export class DeliveryUi {
       await this.edit(placed, staleText());
       throw new TelegramApprovalError("delivery_not_recorded");
     }
+  }
+
+  /** Best effort, bounded, and never throws: closes a message whose send finished after its caller gave up. */
+  private async neutralizeLate(late: unknown): Promise<void> {
+    const where = late as { chatId?: unknown; messageId?: unknown } | null;
+    if (
+      typeof where?.chatId !== "string" ||
+      typeof where.messageId !== "string" ||
+      !TELEGRAM_ID.test(where.chatId) ||
+      !TELEGRAM_ID.test(where.messageId)
+    ) {
+      return;
+    }
+    await this.edit({ chatId: where.chatId, messageId: where.messageId }, staleText());
   }
 
   private async hasDelivery(db: Db, approvalId: string): Promise<boolean> {

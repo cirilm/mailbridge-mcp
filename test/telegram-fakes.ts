@@ -21,6 +21,7 @@ interface UserRow {
 }
 interface IntentRow {
   user_id: string;
+  account_id: string;
   draft_id: string;
   status: string;
   expires_ms: number;
@@ -43,6 +44,10 @@ export class FakePg {
   codes = new Map<string, { code_hash: string; created_ms: number; expires_ms: number }>();
   intents = new Map<string, IntentRow>();
   deliveries = new Map<string, DeliveryRow>();
+  /** Approvals whose Telegram prompt has been claimed (`telegram_prompt_claims`), keyed by approval id. */
+  claims = new Map<string, { user_id: string }>();
+  /** `audit_log` rows written for expiry: `[tool, result]` with the intent they belong to. */
+  audit: { approval_id: string; user_id: string; account_id: string; tool: string; result: string }[] = [];
   readonly statements: string[] = [];
   private failures: { match: RegExp; error: Error }[] = [];
   private hooks: { match: RegExp; run: () => void }[] = [];
@@ -52,7 +57,7 @@ export class FakePg {
   }
 
   addIntent(approvalId: string, userId: string, draftId = "draft-1", status = "pending", ttlMs = 600_000): void {
-    this.intents.set(approvalId, { user_id: userId, draft_id: draftId, status, expires_ms: this.now + ttlMs });
+    this.intents.set(approvalId, { user_id: userId, account_id: `acc-${userId}`, draft_id: draftId, status, expires_ms: this.now + ttlMs });
   }
 
   /** Makes the next statement matching `match` fail with `error`. */
@@ -72,11 +77,7 @@ export class FakePg {
   maxClients = Number.POSITIVE_INFINITY;
   /** Connections released with the destroy flag, which a real pool discards instead of reusing. */
   destroyed = 0;
-  get locksHeld(): number {
-    return this.advisory.size;
-  }
   private clientWaiters: (() => void)[] = [];
-  private advisory = new Map<string, { owner: object; waiters: (() => void)[] }>();
 
   pool(): PgPool {
     const fake = this;
@@ -108,25 +109,6 @@ export class FakePg {
     this.clientWaiters.shift()?.();
   }
 
-  private unlockAll(owner: object): void {
-    for (const [key, lock] of [...this.advisory]) {
-      if (lock.owner !== owner) continue;
-      this.advisory.delete(key);
-      for (const wake of lock.waiters.splice(0)) wake();
-    }
-  }
-
-  private async advisoryLock(key: string, owner: object): Promise<void> {
-    for (;;) {
-      const held = this.advisory.get(key);
-      if (held === undefined || held.owner === owner) {
-        this.advisory.set(key, { owner, waiters: [] });
-        return;
-      }
-      await new Promise<void>((resolve) => held.waiters.push(resolve));
-    }
-  }
-
   /** Writes made inside a transaction record how to undo themselves, so concurrent transactions do not clobber each other. */
   private set<T>(map: Map<string, T>, key: string, value: T, journal?: Undo[]): void {
     const had = map.has(key);
@@ -150,14 +132,12 @@ export class FakePg {
     let journal: Undo[] | undefined;
     let savepoint = 0;
     let released = false;
-    const owner = {};
     const fake = this;
     const undoTo = (mark: number) => {
       while (journal !== undefined && journal.length > mark) journal.pop()?.();
     };
     const end = () => {
       journal = undefined;
-      fake.unlockAll(owner);
     };
     return {
       query: async (text: string, params?: unknown[]) => {
@@ -189,18 +169,13 @@ export class FakePg {
         if (sql.startsWith("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)")) {
           return { rows: [{}], rowCount: 1 };
         }
-        if (sql.startsWith("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")) {
-          await fake.runFaults(sql);
-          await fake.advisoryLock(String(params?.[0]), owner);
-          return { rows: [{}], rowCount: 1 };
-        }
         return fake.exec(text, params ?? [], journal, false);
       },
       release: (destroy?: unknown) => {
         if (released) throw new Error("client released twice");
         released = true;
         if (destroy !== undefined && destroy !== false) fake.destroyed += 1;
-        // A released connection ends its transaction and drops its locks, as the real server does.
+        // A released connection ends its open transaction, as the real server does.
         undoTo(0);
         end();
         fake.giveBack();
@@ -287,11 +262,21 @@ export class FakePg {
       this.set(this.deliveries, approvalId, { user_id: userId, telegram_user_id: telegramId, chat_id: chatId, message_id: messageId, outcome: null, finalized_at: null }, journal);
       return ok([{ approval_id: approvalId }], 1);
     }
-    if (sql.startsWith("UPDATE send_intents SET status = 'expired' WHERE approval_id = $1 AND user_id = $2 AND status = 'pending' AND expires_at <= clock_timestamp() RETURNING status")) {
+    if (sql.startsWith("INSERT INTO telegram_prompt_claims")) {
+      const [approvalId, userId] = p as [string, string];
+      if (!sql.includes("ON CONFLICT (approval_id) DO NOTHING RETURNING approval_id")) throw new Error(`Unexpected claim statement: ${sql}`);
+      if (this.claims.has(approvalId)) return ok();
+      if (this.intents.get(approvalId)?.user_id !== userId) throw Object.assign(new Error("foreign key"), { code: "23503" });
+      this.set(this.claims, approvalId, { user_id: userId }, journal);
+      return ok([{ approval_id: approvalId }], 1);
+    }
+    if (sql.startsWith("WITH moved AS ( UPDATE send_intents SET status = 'expired' WHERE approval_id = $1 AND user_id = $2 AND status = 'pending' AND expires_at <= clock_timestamp() RETURNING user_id, account_id, status ), audit AS ( INSERT INTO audit_log (user_id, account_id, tool, result) SELECT user_id, account_id, 'send_draft', 'expired' FROM moved ) SELECT status FROM moved")) {
       const [approvalId, userId] = p as [string, string];
       const intent = this.intents.get(approvalId);
       if (intent === undefined || intent.user_id !== userId || intent.status !== "pending" || intent.expires_ms > this.now) return ok();
+      // The update and the audit row are one statement: both happen or neither does.
       this.patch(intent, { status: "expired" }, journal);
+      this.audit.push({ approval_id: approvalId, user_id: intent.user_id, account_id: intent.account_id, tool: "send_draft", result: "expired" });
       return ok([{ status: "expired" }]);
     }
     if (sql === "SELECT status FROM send_intents WHERE approval_id = $1 AND user_id = $2") {

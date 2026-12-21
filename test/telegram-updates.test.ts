@@ -143,18 +143,62 @@ describe("button presses", () => {
     await h.tg.handleUpdate(callbackUpdate({}));
     expect(h.db.intents.get("ap-1")?.status).toBe("expired");
     expect(h.db.deliveries.get("ap-1")?.outcome).toBe("expired");
-    const update = h.db.statements.findIndex((s) => s.startsWith("UPDATE send_intents SET status = 'expired'"));
+    const update = h.db.statements.findIndex((s) => s.startsWith("WITH moved AS ( UPDATE send_intents SET status = 'expired'"));
     const finalize = h.db.statements.findIndex((s) => s.startsWith("UPDATE telegram_deliveries SET outcome"));
     expect(update).toBeGreaterThan(-1);
     expect(finalize).toBeGreaterThan(update);
-    expect(h.db.statements.find((s) => s.startsWith("UPDATE send_intents"))).toMatch(/status = 'pending' AND expires_at <= clock_timestamp\(\)/);
+    expect(h.db.statements.find((s) => s.startsWith("WITH moved AS"))).toMatch(/status = 'pending' AND expires_at <= clock_timestamp\(\) RETURNING user_id, account_id, status/);
+  });
+
+  it("audits the expiry in the same statement as the update, once, for a send_draft intent", async () => {
+    const h = await delivered();
+    h.db.now += 600_001;
+    await h.tg.handleUpdate(callbackUpdate({}));
+    expect(h.db.audit).toEqual([{ approval_id: "ap-1", user_id: OWNER.user, account_id: `acc-${OWNER.user}`, tool: "send_draft", result: "expired" }]);
+    // No separate audit statement exists that could be lost between the update and the insert.
+    expect(h.db.statements.filter((s) => s.includes("INSERT INTO audit_log"))).toHaveLength(1);
+    expect(h.db.statements.filter((s) => s.includes("INSERT INTO audit_log"))[0]).toMatch(/^WITH moved AS/);
+  });
+
+  it("writes exactly one audit row for presses racing each other", async () => {
+    const h = await delivered();
+    h.db.now += 600_001;
+    const press = () => callbackUpdate({});
+    await Promise.all([h.tg.handleUpdate(press()), h.tg.handleUpdate(press()), h.tg.handleUpdate(press())]);
+    expect(h.db.audit).toHaveLength(1);
+    expect(h.db.intents.get("ap-1")?.status).toBe("expired");
+  });
+
+  it("writes no second audit row when the core expired the intent first", async () => {
+    const h = await delivered();
+    h.db.now += 600_001;
+    // The core's own expiry (status update plus its send_draft/expired audit row) wins between the snapshot and the update.
+    h.db.before(/^WITH moved AS/, () => {
+      const intent = h.db.intents.get("ap-1")!;
+      intent.status = "expired";
+      h.db.audit.push({ approval_id: "ap-1", user_id: intent.user_id, account_id: intent.account_id, tool: "send_draft", result: "expired" });
+    });
+    await h.tg.handleUpdate(callbackUpdate({}));
+    expect(h.db.audit).toHaveLength(1);
+    expect(h.db.deliveries.get("ap-1")?.outcome).toBe("expired");
+    expect(lastAnswer(h)).toBe("This request has expired.");
+  });
+
+  it("writes no audit row when another writer moved the intent on", async () => {
+    const h = await delivered();
+    h.db.now += 600_001;
+    h.db.before(/^WITH moved AS/, () => {
+      h.db.intents.get("ap-1")!.status = "failed";
+    });
+    await h.tg.handleUpdate(callbackUpdate({}));
+    expect(h.db.audit).toHaveLength(0);
   });
 
   it("does not record expiry when another writer closed the intent after the snapshot", async () => {
     const h = await delivered();
     h.db.now += 600_001;
     // pending moves to failed between the lookup and the conditional update: the update matches nothing.
-    h.db.before(/^UPDATE send_intents SET status = 'expired'/, () => {
+    h.db.before(/^WITH moved AS/, () => {
       h.db.intents.get("ap-1")!.status = "failed";
     });
     await h.tg.handleUpdate(callbackUpdate({}));
@@ -169,7 +213,7 @@ describe("button presses", () => {
     const h = await delivered();
     h.db.now += 600_001;
     // The snapshot said expired, the authoritative update disagrees (clock skew): the intent stays pending.
-    h.db.before(/^UPDATE send_intents SET status = 'expired'/, () => {
+    h.db.before(/^WITH moved AS/, () => {
       h.db.intents.get("ap-1")!.expires_ms = h.db.now + 60_000;
     });
     await h.tg.handleUpdate(callbackUpdate({}));
@@ -182,7 +226,7 @@ describe("button presses", () => {
   it("finalizes nothing when the expiry update fails", async () => {
     const h = await delivered();
     h.db.now += 600_001;
-    h.db.failOn(/^UPDATE send_intents SET status = 'expired'/);
+    h.db.failOn(/^WITH moved AS/);
     await h.tg.handleUpdate(callbackUpdate({}));
     expect(h.db.intents.get("ap-1")?.status).toBe("pending");
     expect(h.db.deliveries.get("ap-1")?.outcome).toBeNull();
