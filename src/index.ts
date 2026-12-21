@@ -7,10 +7,10 @@
  */
 import { Redis } from "ioredis";
 import { pino } from "pino";
-import { createMailbridgeApp } from "./app.js";
+import pg from "pg";
+import { createRuntimeApp } from "./runtime.js";
 import { ConfigError, loadConfig } from "./config.js";
 import { parseMasterKey } from "./crypto/credentials.js";
-import { Store } from "./db/store.js";
 import { redisLike } from "./oauth/redis.js";
 
 function main(): void {
@@ -33,12 +33,13 @@ function main(): void {
   } catch {
     throw new ConfigError("MASTER_KEY must decode to exactly 32 bytes");
   }
-  const store = Store.connect(config.DATABASE_URL);
+  const pool = new pg.Pool({ connectionString: config.DATABASE_URL, max: 10, keepAlive: true });
+  pool.on("error", () => log.warn("postgres connection error"));
   const redis = new Redis(config.REDIS_URL, { maxRetriesPerRequest: 2 });
   // Connection errors can carry the connection string, so only a fixed line is logged.
   redis.on("error", () => log.warn("redis connection error"));
 
-  const app = createMailbridgeApp({ config, store, redis: redisLike(redis), masterKey, log });
+  const app = createRuntimeApp({ config, pool, redis: redisLike(redis), masterKey, log });
   // For example a port that is already in use. Fixed line only: no error object is printed.
   app.server.on("error", () => {
     console.error("mailbridge-mcp failed to start: the HTTP server could not listen on PORT");

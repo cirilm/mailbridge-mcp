@@ -1,8 +1,23 @@
 # Telegram approval module
 
-`src/telegram` is the P1 Telegram side of [the approval contracts](approval-foundation.md): the owner's private binding, the approval prompt with Approve and Reject buttons, bounded webhook handling and finalization. The caller injects the PostgreSQL pool, the Bot API transport and the decision sink; the module installs no webhook, polls nothing and holds no bot token.
+[The server runtime](../src/runtime.ts) connects the Telegram approval channel to the [mail approval service](approval-foundation.md). Both use the same PostgreSQL pool with TCP keepalive. Only an authenticated webhook can submit Telegram updates. The server never installs a webhook or polls.
 
-Apply `003_telegram_prompt_claims.sql` and `004_telegram_recovery.sql` after 002 (`npm run migrate` applies every migration in order). Both only add columns, a table and an index, so 001 and 002 are unchanged.
+## Operator setup
+
+1. Apply migrations 001 through 004 in order with `npm run migrate` in an environment containing the dedicated `DATABASE_URL`. Existing mailboxes start without write grants. Follow [write consent](../README.md#write-consent) for each own Gmail or Microsoft 365 mailbox.
+2. Use a dedicated bot. Set `TELEGRAM_APPROVALS_ENABLED=true`, `TELEGRAM_BOT_TOKEN` and a separate, randomly generated `TELEGRAM_WEBHOOK_SECRET` (32–256 characters from letters, digits, `_` and `-`). Optionally set `TELEGRAM_BOT_USERNAME` without `@` to also accept `/start@name`. Leave all credentials and username empty when unused. Incomplete pairs or invalid settings fail startup. Credentials alone cannot activate the bot.
+3. Set `PUBLIC_URL` to the public HTTPS origin with no path, user information, query or fragment. Terminate TLS at a trusted proxy and restrict direct access to the internal HTTP listener. Forward the exact path `/telegram/webhook`, JSON body and `X-Telegram-Bot-Api-Secret-Token` header unchanged. Disable request body, secret header and Bot API URL logging at every layer. The URL used to call the Bot API contains the bot token.
+4. Start the server. With a trusted private Bot API client, manually call `setWebhook` for this bot with `url` equal to `<PUBLIC_URL>/telegram/webhook`, `secret_token` equal to the webhook secret and `allowed_updates` set to `["message","callback_query"]`. Keep secrets out of command arguments, history, browser URLs and logs. Verify registration using `getWebhookInfo`. Never insert the secret into the callback URL. The endpoint accepts POST only and checks the secret before reading JSON. Missing or incorrect secrets get 401. Disabled approvals leave the route at 404.
+5. Verify the MailBridge user and the owner's Telegram account separately. Build with `npm run build`. From a private, unrecorded local terminal with only the required database configuration in the environment, run the following command.
+
+   ```sh
+   node dist/bind-telegram.js user-1
+   ```
+
+   Replace `user-1` with the existing MailBridge user ID. The CLI requires standard input and output on the same terminal. It cannot detect recording or shoulder surfing. It displays a single `/start` command for the owner to send **only to the verified bot in a private chat**. Anyone who obtains the code can claim the binding first. Never share it with an agent or put it in a ticket. Each new code replaces the previous one, expires in ten minutes and is stored only as a hash. The first valid private use spends it. Existing bindings cannot be replaced this way. There is no MCP binding tool or public issuance endpoint.
+6. Confirm the connection in chat. Sending also requires the operator's per-account `confirm` policy, both verified write grants and a healthy mailbox. A legacy chat ID alone grants nothing. Before disabling the feature, finish pending reviews and remove the webhook manually. Recovery runs only while approvals are enabled.
+
+Telegram receives the account label and address, To/Cc addresses, Bcc count, subject, attachment names, deadline and a short reference. Fields may be truncated. Bodies, Bcc addresses and attachment bytes are excluded. Review the complete draft in the mailbox. The server rechecks the content before submission. Graph has a residual race between the last check and submission. A failed or unconfirmed send requires checking Sent before further action.
 
 ## Concurrency
 
@@ -12,7 +27,7 @@ Apply `003_telegram_prompt_claims.sql` and `004_telegram_recovery.sql` after 002
   2. Only the caller that inserted the claim sends: one bounded `sendMessage` outside any transaction. The returned message must be in the owner's chat.
   3. The message is then recorded in `telegram_deliveries` (see below).
 - A duplicate request returns normally when a delivery is already recorded. While the claim holder has not recorded one, the duplicate fails with `not_pending`; it neither waits nor sends.
-- A claim is never released, not after a failed send and not after a timeout, because the message may exist. The next prompt for that approval is therefore not sent; the intent simply expires. The claim is removed only with its send intent (`ON DELETE CASCADE` on the composite foreign key to `send_intents`).
+- A claim is never released, not after a failed send and not after a timeout, because the message may exist. The core marks a pending request failed on a reported prompt error. A crash can instead leave it pending until expiry. Neither case retries the prompt. The claim is removed only with its send intent (`ON DELETE CASCADE` on the composite foreign key to `send_intents`).
 - When a send finishes after the caller's bounded wait, a bounded best-effort edit removes the buttons of that late message. It gets no delivery row, so its buttons can never be honoured.
 - Messages are edited only to close them; there is no interim "decision received" edit, which could overwrite a final result.
 - An expired pending callback closes the intent with one statement: a conditional `pending → expired` update and the `send_draft` / `expired` audit row (`UPDATE ... RETURNING` feeding `INSERT INTO audit_log ... SELECT`). Only the writer whose update matches gets a row, so a press racing another press or the core's own expiry leaves exactly one audit row. The message is finalized from the status the database then reports.
@@ -72,7 +87,7 @@ Backoff after the n-th attempt is 5 s × 2^(n−1), capped at 15 minutes. Retrie
 
 ### Contract with the core's recovery sweep
 
-The core already runs `Writes.recover()` once a minute and calls `channel.finalize(approval_id, outcome)` for the rows it returns. This module has no timer. Its recovery query is to be filtered on the schedule above, in exactly this form:
+The app runs `WriteStore.recover()` at startup and once a minute while enabled. It removes expired binding codes, settles expired intents and abandoned submissions, and calls `channel.finalize(approval_id, outcome)` for due deliveries. The selection follows the retry schedule.
 
 ```sql
 SELECT approval_id, CASE WHEN status = 'unknown' THEN 'failed' ELSE status END AS outcome
@@ -90,5 +105,14 @@ LIMIT 100
 - The partial index `telegram_deliveries_due (next_attempt_at) WHERE finalized_at IS NULL` serves the filter.
 
 ## Tests
+
+To run the entire suite as a non-root user with local PostgreSQL binaries, set both variables to the same binary directory. The wrapper and the core/runtime tests create separate private clusters with TCP disabled.
+
+```sh
+PG_BIN=/path/to/postgres/bin
+PG_BIN="$PG_BIN" MAILBRIDGE_TEST_PG_BIN="$PG_BIN" bash test/with-private-postgres.sh test
+```
+
+[Runtime tests](../test/runtime-postgres.test.ts) exercise MCP requests, Telegram updates, actual grammY serialization and the Gmail adapter with simulated external APIs. They include mixed concurrent decisions and recovery of a failed edit on restart without another tap.
 
 The fake-database tests run with `npm test`. The real-PostgreSQL tests are opt-in and run with `test/with-private-postgres.sh`, which starts a throwaway cluster on a private Unix socket with synthetic data and removes it afterwards. They apply every migration and check the constraints; they exercise one send under concurrent callers and replicas, a timeout with a queued caller, late-message neutralization, no connection held over the network, and expiry against a racing core expiry. They also exercise the recovery paths: a `COMMIT` whose reply is lost (applied, never applied, and applied late while the recheck waits), a recheck that cannot settle, a lock timeout on the claim row, a registration delayed behind an abandonment, an intent that stopped being live before the insert, concurrent finalizers across replicas, backoff and retry without a tap, recovery after a crash mid-edit, permanent failures, a hint that disagrees with the stored outcome, and the documented sweep query.

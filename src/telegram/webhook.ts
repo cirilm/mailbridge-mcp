@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 /** Telegram sends the secret it was given when the webhook was set, in this header. */
 export const SECRET_HEADER = "x-telegram-bot-api-secret-token";
 /** Telegram allows 1 to 256 of A-Z a-z 0-9 _ -. Require enough length to be unguessable. */
-const SECRET = /^[A-Za-z0-9_-]{32,256}$/;
+export const WEBHOOK_SECRET = /^[A-Za-z0-9_-]{32,256}$/;
 
 export const MAX_UPDATE_BYTES = 65_536;
 export const DEFAULT_BODY_TIMEOUT_MS = 5_000;
@@ -78,7 +78,7 @@ function readBody(req: IncomingMessage, max: number, timeoutMs: number): Promise
  * action is idempotent; failures are answered to the user in the chat instead.
  */
 export function createWebhookHandler(options: WebhookOptions): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
-  if (!SECRET.test(options.secret)) {
+  if (!WEBHOOK_SECRET.test(options.secret)) {
     throw new Error("The Telegram webhook secret must be 32 to 256 characters of A-Z a-z 0-9 _ -.");
   }
   const expected = digest(options.secret);

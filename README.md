@@ -1,6 +1,6 @@
 # MailBridge MCP
 
-One MCP server for all your mailboxes. Lets any MCP client (Claude, agents, internal tools) read, search, draft and send email across **Microsoft 365** (including shared mailboxes), **Gmail** and **any IMAP/SMTP** server.
+One MCP server for multiple **Microsoft 365** and **Gmail** mailboxes. MCP clients can read and search mail, create drafts with separate consent and request an owner-approved send. IMAP/SMTP is planned.
 
 > Status: early development. Not ready for production use. See [live verification status](STATUS.md).
 
@@ -10,8 +10,8 @@ Existing MCP mail connectors cover one provider and one account. MailBridge give
 
 ## Key principles
 
-- **Draft first.** New accounts are `draft_only`: the agent writes drafts, you send them from your own mail app. There is no direct-send mode.
-- **Human approval.** Accounts switched to `confirm` can send a draft only after one-tap approval in Telegram, and only if the draft is unchanged.
+- **Draft first.** New accounts have read access and a `draft_only` policy. After draft consent, the agent can save drafts for you to send in your mail app. There is no direct-send mode.
+- **Human approval.** Sending requires write consent, the `confirm` policy and approval in the owner’s private Telegram chat. MailBridge checks the draft again before submission.
 - **Untrusted content.** Every message and attachment is returned marked `untrusted: true`; send rules are enforced server-side, never by the client.
 - **No secrets in logs.** Mailbox credentials are encrypted per account (AES-256-GCM); message bodies are never logged or stored.
 - **Free and open.** AGPL-3.0, built only on OSI-licensed dependencies.
@@ -19,7 +19,7 @@ Existing MCP mail connectors cover one provider and one account. MailBridge give
 ## Architecture
 
 ```
-MCP clients ──MCP (streamable HTTP, OAuth 2.1)──▶ Mail service (TypeScript)
+MCP clients ──MCP (streamable HTTP, bearer token)──▶ Mail service (TypeScript)
                                                    ├─ M365 adapter   (msal-node + Microsoft Graph)
                                                    ├─ Gmail adapter  (googleapis)
                                                    └─ IMAP adapter   (imapflow + nodemailer)
@@ -117,11 +117,19 @@ whose refresh token was rejected shows `status: "reauth_required"` and is reconn
 
 ### Write consent
 
-Apply migration 002 first. Connect the mailbox normally, then repeat the authenticated `POST /oauth/{provider}/start` with the existing `account_id` and `write_access` set to `"draft"` or `"send"` in the JSON body. Include the same tenant GUID for Microsoft. Complete the new browser consent with the same mailbox. A normal read-only reconnect clears both write grants.
+Apply all migrations through 004 before starting the server, including when Telegram is off. Connect the mailbox normally, then repeat the authenticated `POST /oauth/{provider}/start` with the existing `account_id` and `write_access` set to `"draft"` or `"send"` in the JSON body. Include the same tenant GUID for Microsoft. Complete the new browser consent with the same mailbox. A successful read-only reconnect clears both local write grants. Draft consent grants only `draft`, even after earlier send consent. Send consent grants both `draft` and `send`. The send policy survives reconnects. `list_accounts` shows that policy and mailbox status but omits grants.
 
 Gmail adds `gmail.compose`, which also permits sending at Google. MailBridge grants local send access only when explicitly requested. Microsoft requests `Mail.ReadWrite` in place of `Mail.Read` and adds `Mail.Send` for sending. The callback verifies granted scopes and immutable mailbox identity. Refresh can only reduce write access. Missing scope evidence on refresh clears write grants.
 
-The operator controls `accounts.send_policy` separately. OAuth and MCP never switch it to `confirm`. Sending also requires a private owner binding and an injected approval channel. See [write tool behavior](docs/tools.md#writing-mail) and [approval integration](docs/approval-foundation.md).
+The operator controls `accounts.send_policy` separately. OAuth and MCP never switch it to `confirm`. A mailbox with draft consent can use `create_draft` while Telegram is off.
+
+### Telegram approvals (optional)
+
+1. Follow [Telegram setup and private binding](docs/telegram.md#operator-setup) to configure a dedicated bot, HTTPS webhook and one-time owner code. The endpoint returns 404 by default. MailBridge never registers the webhook or polls Telegram.
+2. After verifying the owner and mailbox, the operator can set `accounts.send_policy` to `confirm` for that exact `user_id` and `account_id` in the dedicated database. Leave `granted_capabilities` to OAuth. Restore `draft_only` to block new send requests.
+3. Call `send_draft` with the account and draft IDs. Success means pending for up to ten minutes. Review the full draft in the mailbox, including Bcc and attachments, then approve or reject in Telegram. Telegram receives a limited summary. Avoid editing during approval, especially on Graph.
+
+See [write tool behavior](docs/tools.md#writing-mail) and [approval recovery](docs/approval-foundation.md#core-integration-and-recovery). Check Sent before taking further action on an unconfirmed submission. MailBridge never automatically retries mail submission.
 
 ### OAuth apps
 
@@ -183,7 +191,7 @@ bucket: treat the bucket with the same care as the mailbox.
 
 - Microsoft Graph can list a larger attachment size in `get_message` than the decoded file size.
   Use `get_attachment.size_bytes` for the actual file size.
-- Draft and send tests use simulated providers. Graph has a residual edit race between final version check and submission.
+- Draft, send and Telegram tests use simulated providers. Graph has a residual edit race between final version check and submission.
 - One own mailbox per onboarding; no shared mailboxes through onboarding, IMAP has no read path.
 - Static bearer tokens (no OAuth 2.1 for MCP clients yet) and no token-management CLI.
 - Google refresh tokens in *Testing* status expire after seven days; tenants can revoke or restrict consent at any time.

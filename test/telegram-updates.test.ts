@@ -360,19 +360,19 @@ describe("/start binding", () => {
     expect(h.transport.sent[0]).toMatchObject({ chatId: "3003", text: "Telegram is connected. Send approvals will appear here." });
     expect(h.transport.sent[0]?.buttons).toBeUndefined();
     await h.tg.handleUpdate(startUpdate(`/start ${h.code}`));
-    expect(h.transport.sent[1]?.text).toBe("This link is invalid or has expired. Request a new one in MailBridge.");
+    expect(h.transport.sent[1]?.text).toBe("This code is invalid or has expired. Ask your MailBridge operator for a new one.");
     expect(JSON.stringify(h.transport.sent)).not.toContain(h.code);
   });
 
   it("tells a sender with no payload how to connect, and rejects malformed or unknown codes", async () => {
     const h = await withCode();
     await h.tg.handleUpdate(startUpdate("/start"));
-    expect(h.transport.sent[0]?.text).toMatch(/open the connection link/);
+    expect(h.transport.sent[0]?.text).toMatch(/one-time code/);
     await h.tg.handleUpdate(startUpdate("/start not-a-code"));
     await h.tg.handleUpdate(startUpdate(`/start ${"A".repeat(43)}`));
     expect(h.transport.sent.slice(1).map((m) => m.text)).toEqual([
-      "This link is invalid or has expired. Request a new one in MailBridge.",
-      "This link is invalid or has expired. Request a new one in MailBridge.",
+      "This code is invalid or has expired. Ask your MailBridge operator for a new one.",
+      "This code is invalid or has expired. Ask your MailBridge operator for a new one.",
     ]);
     expect(h.db.users.get("fresh")?.telegram_user_id).toBeNull();
   });

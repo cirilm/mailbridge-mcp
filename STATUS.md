@@ -7,13 +7,13 @@ refresh for Gmail and Microsoft 365, `search_messages`, `get_message` and `get_a
 Local verification passed with PostgreSQL, Valkey and an HTTPS S3-compatible bucket using synthetic mail.
 **The Gmail and Microsoft 365 read paths passed live checks on 21 December 2026**, including repeat
 attachment downloads. Search edge cases, reconnect and revocation still need live checks.
-Gmail and Graph draft creation and approval-gated sending have synthetic provider coverage only. MailBridge is not ready for production.
+Gmail and Graph writes and Telegram approvals have synthetic provider coverage only. MailBridge is not ready for production.
 
 ## What works in the code
 
 - The [HTTP application](src/app.ts) exposes `/healthz`, a stateless `/mcp` endpoint with bearer-token
-  authentication and the `/oauth/*` onboarding routes. It is built from injected collaborators and has no import side
-  effects; [src/index.ts](src/index.ts) is the only entry point (environment, connections, listen). Each request builds its
+  authentication, `/oauth/*` onboarding and the optional `/telegram/webhook` route. It is built from injected collaborators and has no import side
+  effects; [src/index.ts](src/index.ts) starts the server through [the runtime](src/runtime.ts). Each request builds its
   MCP server with `createMailbridgeServer`. Start-up errors are sanitized (they name settings, never values) and no
   error object is logged.
 - **OAuth onboarding** ([src/oauth](src/oauth)): `POST /oauth/{gmail|m365}/start` (bearer), one-time launch URL, binding
@@ -54,8 +54,12 @@ Gmail and Graph draft creation and approval-gated sending have synthetic provide
   deadline.
 - Read errors are fixed codes with fixed messages (HTTP 403 is `provider_error`, 401 is `auth_expired`). Reads are
   scoped to the current user's accounts, are audited, and are withheld when the audit write fails.
-- [Send policy](src/policy/sendPolicy.ts) includes draft-only restrictions, recipient checks and approval
-  validation. Sending requires a configured approval channel and a bound owner.
+- [Write consent](README.md#write-consent) is per mailbox. A read-only reconnect clears both write grants and
+  leaves the send policy in place. Refresh can narrow grants. Sending requires both grants and `confirm`.
+- [Telegram approvals](docs/telegram.md#operator-setup) default to off. Operators register the webhook manually
+  and issue a single-use binding code from a private terminal. Only the bound owner's exact private message can
+  authorize the unchanged draft. The [write store](src/db/writes.ts) records one submission claim. Recovery
+  retries due Telegram edits and leaves uncertain submissions blocked.
 
 ## Limits of the read path
 
@@ -100,6 +104,14 @@ then verify reconnect and revocation with both providers.
 
 ## Verification
 
+### Local approval integration
+
+[Loopback tests](test/runtime-postgres.test.ts) drive a real MCP client and authenticated webhook through the
+runtime on disposable PostgreSQL through migration 004. Gmail and Telegram HTTP responses are simulated.
+Checks cover private binding, a wrong message, concurrent approval and rejection, unchanged and changed drafts,
+expiry, uncertain submission and a failed final edit recovered after restart. Live bot registration, write consent
+and actual mail submission remain unverified.
+
 ### Live Microsoft 365 verification
 
 On 21 December 2026, revision `69c79b0` passed Chrome consent, mailbox search, forced token refresh,
@@ -132,6 +144,10 @@ PostgreSQL 17.4, Valkey 8.1.3 and SeaweedFS 4.58. Only the external mail and ide
   original bytes. The one-day lifecycle rule survived a storage restart. Test objects were deleted explicitly.
 
 ### Automated checks
+
+The P1 runtime integration passed typecheck, build and 1,148 tests in 29 files locally, including the
+[private PostgreSQL suites](docs/telegram.md#tests). A separate disposable-database check in a private
+pseudoterminal verified CLI issuance, replacement, hash storage and failure for an unknown user.
 
 [CI passed on `2f2c319`](https://github.com/cirilm/mailbridge-mcp/actions/runs/50670908906).
 

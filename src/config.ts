@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { WEBHOOK_SECRET } from "./telegram/webhook.js";
 import { MAX_LINK_TTL_SECONDS, DEFAULT_LINK_TTL_SECONDS } from "./attachments/storage.js";
 
 /** A configuration problem. The message names settings only, never a configured value, so it is safe to print. */
@@ -38,7 +39,10 @@ const Env = z.object({
   M365_CLIENT_SECRET: z.string().optional(),
   GOOGLE_CLIENT_ID: z.string().optional(),
   GOOGLE_CLIENT_SECRET: z.string().optional(),
-  TELEGRAM_BOT_TOKEN: z.string().optional(),
+  TELEGRAM_APPROVALS_ENABLED: z.preprocess(unsetIfEmpty, z.enum(["true", "false"]).default("false")),
+  TELEGRAM_BOT_TOKEN: z.preprocess(unsetIfEmpty, z.string().optional()),
+  TELEGRAM_WEBHOOK_SECRET: z.preprocess(unsetIfEmpty, z.string().optional()),
+  TELEGRAM_BOT_USERNAME: z.preprocess(unsetIfEmpty, z.string().optional()),
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace"]).default("info"),
 });
 
@@ -128,6 +132,26 @@ export function attachmentLinkSettings(env: AttachmentLinkEnv): S3LinkSettings |
   };
 }
 
+/** A leftover bot credential must never enable sending. Validate the public HTTPS endpoint before listening. */
+export function telegramSettings(env: Config) {
+  const { TELEGRAM_BOT_TOKEN: token, TELEGRAM_WEBHOOK_SECRET: webhookSecret, TELEGRAM_BOT_USERNAME: botUsername } = env;
+  if (env.TELEGRAM_APPROVALS_ENABLED !== "true" && !token && !webhookSecret && !botUsername) return undefined;
+  if (!token || !/^[1-9]\d{0,19}:[A-Za-z0-9_-]{32,128}$/.test(token)) {
+    throw new ConfigError("TELEGRAM_BOT_TOKEN is missing or invalid");
+  }
+  if (!webhookSecret || !WEBHOOK_SECRET.test(webhookSecret)) {
+    throw new ConfigError("TELEGRAM_WEBHOOK_SECRET is missing or invalid");
+  }
+  if (botUsername !== undefined && !/^[A-Za-z0-9_]{1,64}$/.test(botUsername)) {
+    throw new ConfigError("TELEGRAM_BOT_USERNAME must be the bot name without @");
+  }
+  if (env.TELEGRAM_APPROVALS_ENABLED !== "true") return undefined;
+  if (!/^https:\/\/[^/?#@\s\\]+\/?$/i.test(env.PUBLIC_URL)) {
+    throw new ConfigError("PUBLIC_URL must be an HTTPS origin for Telegram approvals");
+  }
+  return { token, webhookSecret, botUsername };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const parsed = Env.safeParse(env);
   if (!parsed.success) {
@@ -136,5 +160,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   // Fail at start, not at the first attachment request.
   attachmentLinkSettings(parsed.data);
+  telegramSettings(parsed.data);
   return parsed.data;
 }

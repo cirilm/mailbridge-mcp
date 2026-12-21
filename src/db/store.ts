@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import pg from "pg";
+import type pg from "pg";
 import { WriteStore } from "./writes.js";
 import type { Account, WriteCapability } from "../adapters/types.js";
 
@@ -30,10 +30,6 @@ export class Store {
   readonly writes: WriteStore;
   constructor(private readonly pool: pg.Pool) {
     this.writes = new WriteStore(pool);
-  }
-
-  static connect(url: string): Store {
-    return new Store(new pg.Pool({ connectionString: url, max: 10 }));
   }
 
   async userForToken(bearer: string): Promise<string | null> {

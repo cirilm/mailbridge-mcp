@@ -6,6 +6,8 @@ INSERT INTO users(user_id,email,telegram_chat) VALUES ('u','u@example.test','1')
 INSERT INTO accounts(account_id,user_id,address,label,provider,auth_type,credentials)
   VALUES ('a','u','a@example.test','A','gmail','oauth2','synthetic');
 \ir ../src/db/migrations/002_approvals.sql
+\ir ../src/db/migrations/003_telegram_prompt_claims.sql
+\ir ../src/db/migrations/004_telegram_recovery.sql
 
 CREATE FUNCTION pg_temp.must_fail(stmt text, expected text) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN

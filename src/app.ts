@@ -21,7 +21,7 @@ import type { MailAdapter, Provider } from "./adapters/types.js";
 import { createS3AttachmentStorage } from "./attachments/s3.js";
 import { resolveLinkConfig, type AttachmentLinkConfig, type AttachmentStorage } from "./attachments/storage.js";
 import { attachmentLinkSettings, type Config, type S3LinkSettings } from "./config.js";
-import type { ApprovalChannel, ApprovalDecisionSink } from "./telegram/approval.js";
+import type { ApprovalChannel, ApprovalDecisionSink, TelegramApproval } from "./telegram/index.js";
 import { ApprovalService } from "./tools/write.js";
 import type { Store } from "./db/store.js";
 import { createOAuthService } from "./oauth/service.js";
@@ -68,6 +68,7 @@ export type AppConfig = Pick<
 
 export interface AppDeps {
   approvalChannel?: ApprovalChannel;
+  telegramWebhook?: TelegramApproval["webhook"];
   config: AppConfig;
   store: AppStore;
   redis: RedisLike;
@@ -200,6 +201,13 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
       url = new URL(req.url ?? "/", deps.config.PUBLIC_URL);
     } catch {
       res.writeHead(400).end();
+      return;
+    }
+    if (req.url === "/telegram/webhook" && deps.telegramWebhook) {
+      deps.telegramWebhook(req, res).catch(() => {
+        deps.log.warn({}, "telegram webhook failed");
+        if (!res.headersSent) res.writeHead(500).end();
+      });
       return;
     }
     if (url.pathname === "/healthz") {

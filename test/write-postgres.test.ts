@@ -1,41 +1,21 @@
 /** Set MAILBRIDGE_TEST_PG_BIN to a local PostgreSQL bin directory. Never connects to an existing cluster. */
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { bin, privatePostgres } from "./private-postgres.js";
 import { setTimeout as wait } from "node:timers/promises";
-import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type pg from "pg";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { GmailAdapter } from "../src/adapters/gmail.js";
 import type { Account, DraftSnapshot } from "../src/adapters/types.js";
 import { Store } from "../src/db/store.js";
 import { ApprovalService } from "../src/tools/write.js";
 
-const bin = process.env.MAILBRIDGE_TEST_PG_BIN;
 describe.skipIf(!bin)("isolated PostgreSQL approval transactions", () => {
-  let dir: string;
+  const database = privatePostgres();
   let pool: pg.Pool;
   let store: Store;
   let account: Account;
-  let running = false;
-  function run(exe: string, ...args: string[]) {
-    execFileSync(join(bin!, exe), args, { env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, stdio: "pipe" });
-  }
-  beforeAll(async () => {
-    dir = mkdtempSync("/tmp/mailbridge-pg-");
-    run("initdb", "-D", dir, "-U", "test", "--auth-local=trust", "--auth-host=reject", "--encoding=UTF8", "--no-sync");
-    run("pg_ctl", "-D", dir, "-l", join(dir, "server.log"), "-o", `-k ${dir} -c listen_addresses=''`, "-w", "start");
-    running = true;
-    run("psql", "-X", "-h", dir, "-d", "postgres", "-U", "test", "-f", "test/approval-migration.sql");
-    pool = new pg.Pool({ host: dir, database: "postgres", user: "test", port: 5432, ssl: false });
+  beforeAll(() => {
+    pool = database();
     store = new Store(pool);
-    for (const migration of ["001_init", "002_approvals"]) {
-      await pool.query(readFileSync("src/db/migrations/" + migration + ".sql", "utf8"));
-    }
-  }, 30000);
-  afterAll(async () => {
-    await pool?.end();
-    if (running) run("pg_ctl", "-D", dir, "-m", "fast", "-w", "stop");
-    if (dir) rmSync(dir, { recursive: true });
   });
   beforeEach(async () => {
     await pool.query(`TRUNCATE users,audit_log CASCADE;

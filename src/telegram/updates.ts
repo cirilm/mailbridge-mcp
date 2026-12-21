@@ -19,9 +19,9 @@ const TEXT = {
   alreadyApproved: "Already approved. Waiting for the send result.",
   expired: "This request has expired.",
   done: "This request has already been handled.",
-  startHelp: "To connect this chat, open the connection link that MailBridge showed you.",
+  startHelp: "Ask your MailBridge operator for a one-time code and send /start followed by the code here.",
   bound: "Telegram is connected. Send approvals will appear here.",
-  bindInvalid: "This link is invalid or has expired. Request a new one in MailBridge.",
+  bindInvalid: "This code is invalid or has expired. Ask your MailBridge operator for a new one.",
   bindFailed: "Could not connect right now. Please try again.",
 } as const;
 

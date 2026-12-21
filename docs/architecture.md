@@ -46,7 +46,7 @@ After authorization, `get_attachment` rereads the full message and requires a si
 
 ## Wiring
 
-`src/app.ts` builds the HTTP application from injected collaborators (database store, Redis, master key, logger, provider `fetch`, adapters, storage factory) and returns a server that is not listening; importing it has no side effects. `src/index.ts` is the only entry point: it reads the environment, connects PostgreSQL and Redis and starts listening. Tests build the same application with fakes and drive it through a real loopback HTTP server and an MCP client.
+`src/app.ts` builds the HTTP application from injected collaborators (database store, Redis, master key, logger, provider `fetch`, adapters, storage factory) and returns a server that is not listening; importing it has no side effects. `src/index.ts` reads the environment, connects PostgreSQL and Redis and starts listening. [The runtime](../src/runtime.ts) shares one PostgreSQL pool across the store and optional grammY approval channel. [Binding code issuance](telegram.md#operator-setup) runs separately as a local operator CLI. Tests build the same application with fakes and drive it through a real loopback HTTP server and an MCP client.
 
 Each `/mcp` request authenticates a bearer token, creates one MCP server through `createMailbridgeServer` with the user's context and the tool dependencies, and discards it afterwards (stateless). Start-up configuration errors are fixed, sanitized messages that name settings, never values; no error object is logged anywhere in the request path.
 
@@ -74,8 +74,8 @@ Automated tests use synthetic provider responses. See [live verification status]
 | 2–3 | Service resolves attachments, checks recipient rules, size and rate limits |
 | 4 | Adapter saves the draft in the real mailbox (Graph or Gmail draft) |
 | 5 | Client gets `draft_id`. **`draft_only` accounts stop here**: the user sends from their own mail app |
-| 6 | On `confirm` accounts the client calls `send_draft` |
-| 7 | Telegram message to the owner: account, recipients, subject, attachments, Approve / Reject |
+| 6 | On `confirm` accounts with both write grants, a private owner binding and Telegram enabled, the client calls `send_draft` |
+| 7 | Private Telegram prompt shows account, To/Cc, Bcc count, subject, filenames and Approve / Reject buttons |
 | 8 | Approve consumes a [pending intent](approval-foundation.md) bound to owner, account, draft and hash within ten minutes of creation |
 | 9 | Re-read and verify the snapshot before claiming a single send (Graph snapshot and changeKey, Gmail approved MIME) |
 | 10–11 | Audit row with recipient and attachment hashes. The client receives only pending status at step 6. The channel finalizes the outcome. |
@@ -97,4 +97,4 @@ Automated tests use synthetic provider responses. See [live verification status]
 
 ## Exposure
 
-Only the service (MCP endpoint, sign-up/onboarding pages, OAuth callbacks) is reachable from the internet, behind a reverse proxy. Postgres and Redis stay on the internal network. If attachment links are enabled, the bucket is reachable only through presigned links (public access blocked) and its lifecycle rule is part of the deployment.
+Only the service (MCP endpoint, onboarding, OAuth callbacks and optional Telegram webhook) is reachable from the internet, behind a reverse proxy. Postgres and Redis stay on the internal network. If attachment links are enabled, the bucket is reachable only through presigned links (public access blocked) and its lifecycle rule is part of the deployment.

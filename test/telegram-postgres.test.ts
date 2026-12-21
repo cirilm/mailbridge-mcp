@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { WriteStore } from "../src/db/writes.js";
 import { createBindingService } from "../src/telegram/binding.js";
 import { createTelegramApproval } from "../src/telegram/index.js";
 import { finalText, staleText } from "../src/telegram/format.js";
@@ -32,13 +33,6 @@ function open(max: number): pg.Pool {
     options: `-c search_path=${schema}`,
   });
 }
-
-/** The query the core's recovery sweep runs, as documented in docs/telegram.md. */
-const RECOVERY_SELECT = `SELECT approval_id, CASE WHEN status = 'unknown' THEN 'failed' ELSE status END AS outcome
-  FROM send_intents JOIN telegram_deliveries USING (user_id, approval_id)
-  WHERE finalized_at IS NULL AND next_attempt_at <= clock_timestamp()
-    AND status IN ('sent', 'rejected', 'expired', 'failed', 'unknown')
-  ORDER BY next_attempt_at, updated_at LIMIT 100`;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const noSink = { onDecision: async (): Promise<void> => void Promise.reject(new Error("unused")) };
@@ -673,7 +667,7 @@ describe.skipIf(socket === undefined)("Telegram module on a real PostgreSQL", ()
       const first = wire(common);
       await first.tg.channel.requestApproval(requestFor(approvalId, userId));
       first.transport.edits.length = 0;
-      await setStatus(approvalId, status);
+      if (status !== "pending") await setStatus(approvalId, status);
       return { userId, ...first };
     }
 
@@ -757,20 +751,24 @@ describe.skipIf(socket === undefined)("Telegram module on a real PostgreSQL", ()
     it("serves the documented recovery query: only due, terminal, unfinalized deliveries, oldest due first, at most 100", async () => {
       for (const [i, status] of (["rejected", "failed", "rejected", "rejected", "pending"] as const).entries()) {
         const id = `pgr-sweep-${i}`;
-        await ready(id, String(8200 + i), status === "pending" ? "rejected" : status);
-        if (status === "pending") await admin.query("ALTER TABLE send_intents DISABLE TRIGGER send_transition").then(() => admin.query("UPDATE send_intents SET status = 'pending' WHERE approval_id = $1", [id])).finally(() => admin.query("ALTER TABLE send_intents ENABLE TRIGGER send_transition"));
+        await ready(id, String(8200 + i), status);
       }
-      // 0 is due long ago, 1 is due recently, 2 is under a lease, 3 is already finalized, 4 is not terminal.
-      await admin.query("UPDATE telegram_deliveries SET next_attempt_at = clock_timestamp() - interval '2 hours' WHERE approval_id = 'pgr-sweep-0'");
-      await admin.query("UPDATE telegram_deliveries SET next_attempt_at = clock_timestamp() - interval '1 minute' WHERE approval_id = 'pgr-sweep-1'");
+      // 1 is due long ago, 0 is due recently, 2 is under a lease, 3 is already finalized, 4 is not terminal.
+      await admin.query("UPDATE telegram_deliveries SET next_attempt_at = clock_timestamp() - interval '2 hours' WHERE approval_id = 'pgr-sweep-1'");
+      await admin.query("UPDATE telegram_deliveries SET next_attempt_at = clock_timestamp() - interval '1 minute' WHERE approval_id = 'pgr-sweep-0'");
       await admin.query("UPDATE telegram_deliveries SET next_attempt_at = clock_timestamp() + interval '1 hour' WHERE approval_id = 'pgr-sweep-2'");
       await admin.query("UPDATE telegram_deliveries SET outcome = 'rejected', finalized_at = clock_timestamp() WHERE approval_id = 'pgr-sweep-3'");
-      const due = await admin.query<{ approval_id: string; outcome: string }>(RECOVERY_SELECT);
-      expect(due.rows.filter((r) => r.approval_id.startsWith("pgr-sweep-")).map((r) => [r.approval_id, r.outcome])).toEqual([
-        ["pgr-sweep-0", "rejected"],
+      const store = new WriteStore(admin);
+      const due = await store.recover();
+      expect(due.filter((r) => r.approval_id.startsWith("pgr-sweep-")).map((r) => [r.approval_id, r.outcome])).toEqual([
         ["pgr-sweep-1", "failed"],
+        ["pgr-sweep-0", "rejected"],
       ]);
-      expect(due.rows.length).toBeLessThanOrEqual(100);
+      // A shared due date leaves the intent update time to break ties.
+      const ids = Array.from({ length: 101 }, (_, i) => `pgr-batch-${i}`);
+      for (const [i, id] of ids.entries()) await ready(id, String(9000 + i));
+      await admin.query("UPDATE telegram_deliveries SET next_attempt_at = now() - interval '1 day' WHERE approval_id LIKE 'pgr-batch-%'");
+      expect((await store.recover()).map((r) => r.approval_id)).toEqual(ids.slice(0, 100));
     });
 
     it("keeps the new columns constrained", async () => {

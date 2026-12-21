@@ -3,7 +3,7 @@
  * Synthetic values only; nothing here reads the real environment.
  */
 import { describe, expect, it } from "vitest";
-import { ConfigError, attachmentLinkSettings, loadConfig } from "../src/config.js";
+import { ConfigError, attachmentLinkSettings, telegramSettings, loadConfig } from "../src/config.js";
 
 const BASE = {
   PUBLIC_URL: "https://mail.example.test",
@@ -21,7 +21,7 @@ const S3 = {
   S3_SECRET_KEY: "synthetic-secret-key-value",
 };
 
-function message(env: Record<string, string>): string {
+function message(env: NodeJS.ProcessEnv): string {
   try {
     loadConfig({ ...BASE, ...env });
   } catch (err) {
@@ -155,5 +155,40 @@ describe("enabled attachment links", () => {
   it("never puts a configured value in any error", () => {
     const text = message({ ...S3, S3_ENDPOINT: "http://secret-host.example.test", S3_SECRET_KEY: "super-secret-value", S3_ACCESS_KEY: "AKIASECRET" });
     for (const value of ["secret-host", "super-secret-value", "AKIASECRET", "synthetic-bucket"]) expect(text).not.toContain(value);
+  });
+});
+
+describe("Telegram approvals", () => {
+  const token = "123:" + "x".repeat(35);
+  const secret = "s".repeat(43);
+  const enabled = {
+    TELEGRAM_APPROVALS_ENABLED: "true",
+    TELEGRAM_BOT_TOKEN: token,
+    TELEGRAM_WEBHOOK_SECRET: secret,
+  };
+
+  it("requires explicit opt-in even when both credentials are present", () => {
+    expect(telegramSettings(loadConfig(BASE))).toBeUndefined();
+    expect(telegramSettings(loadConfig({ ...BASE, ...enabled, TELEGRAM_APPROVALS_ENABLED: "" }))).toBeUndefined();
+    expect(telegramSettings(loadConfig({ ...BASE, ...enabled }))).toMatchObject({ token, webhookSecret: secret });
+  });
+
+  it.each([
+    { TELEGRAM_APPROVALS_ENABLED: "yes" },
+    { TELEGRAM_BOT_TOKEN: "" }, { TELEGRAM_BOT_TOKEN: token + "/bad" },
+    { TELEGRAM_WEBHOOK_SECRET: "" }, { TELEGRAM_WEBHOOK_SECRET: secret + "!" },
+    { TELEGRAM_WEBHOOK_SECRET: "x".repeat(31) }, { TELEGRAM_WEBHOOK_SECRET: "x".repeat(257) },
+    { TELEGRAM_BOT_USERNAME: "@wrong" },
+    ...["http://localhost", "https://mail.example.test/path", "https://u@mail.example.test", "https://mail.example.test?x",
+      "https://mail.example.test#fragment"].map((PUBLIC_URL) => ({ PUBLIC_URL })),
+  ])("rejects malformed configuration without echoing any values, case %#", (override) => {
+    const error = message({ ...enabled, ...override });
+    expect(error).toContain(Object.keys(override)[0]!);
+    for (const value of [token, secret, ...Object.values(override)]) if (value) expect(error).not.toContain(value);
+  });
+
+  it("rejects an incomplete pair even without the flag", () => {
+    expect(message({ TELEGRAM_BOT_TOKEN: token })).toContain("TELEGRAM_WEBHOOK_SECRET");
+    expect(message({ TELEGRAM_WEBHOOK_SECRET: secret })).toContain("TELEGRAM_BOT_TOKEN");
   });
 });

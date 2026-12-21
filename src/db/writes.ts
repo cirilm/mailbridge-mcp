@@ -208,12 +208,14 @@ export class WriteStore {
         UPDATE send_intents SET status='unknown' WHERE status='sending' AND updated_at < clock_timestamp()-interval '5 minutes'
         RETURNING user_id,account_id)
         INSERT INTO audit_log(user_id,account_id,tool,result) SELECT user_id,account_id,'send_draft','unknown' FROM abandoned`);
+      await c.query("DELETE FROM telegram_binding_codes WHERE expires_at <= clock_timestamp()");
       await c.query("DELETE FROM write_rate_limits WHERE window_start < clock_timestamp()-interval '1 day'");
       return (await c.query<{approval_id: string; outcome: "sent" | "rejected" | "expired" | "failed"}>(
         `SELECT approval_id,CASE WHEN status='unknown' THEN 'failed' ELSE status END AS outcome
          FROM send_intents JOIN telegram_deliveries USING(user_id,approval_id)
-         WHERE finalized_at IS NULL AND status IN ('sent','rejected','expired','failed','unknown')
-         ORDER BY updated_at LIMIT 100`)).rows;
+         WHERE finalized_at IS NULL AND next_attempt_at <= clock_timestamp()
+           AND status IN ('sent','rejected','expired','failed','unknown')
+         ORDER BY next_attempt_at, updated_at LIMIT 100`)).rows;
     });
   }
 }
