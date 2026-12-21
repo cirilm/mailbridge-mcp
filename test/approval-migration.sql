@@ -34,20 +34,35 @@ SELECT pg_temp.must_fail($$INSERT INTO write_rate_limits VALUES ('u',NULL,'send'
 
 PREPARE intent AS INSERT INTO send_intents(approval_id,user_id,account_id,draft_id,content_hash,idempotency_key,pending_slot)
   VALUES ($1,$2,'a',$3,repeat('a',64),$4,$5);
-SELECT pg_temp.must_fail($$EXECUTE intent('x','v','d','k',1)$$,'23503');
-EXECUTE intent('i','u','d','k',1);
-SELECT pg_temp.must_fail($$EXECUTE intent('j','u','e','l',1)$$,'23505');
-SELECT pg_temp.must_fail($$EXECUTE intent('j','u','e','l',6)$$,'23514');
-SELECT pg_temp.must_fail($$EXECUTE intent('j','u','e','k',2)$$,'23505');
+SELECT pg_temp.must_fail($$EXECUTE intent('x','v','d',repeat('b',64),1)$$,'23503');
+SELECT pg_temp.must_fail($$EXECUTE intent('i','u','d',repeat('b',63),1)$$,'23514');
+SELECT pg_temp.must_fail($$EXECUTE intent('i','u','d',repeat('B',64),1)$$,'23514');
+SELECT pg_temp.must_fail($$EXECUTE intent('i','u','d',repeat('g',64),1)$$,'23514');
+EXECUTE intent('i','u','d',repeat('b',64),1);
+SELECT pg_temp.must_fail($$EXECUTE intent('j','u','e',repeat('c',64),1)$$,'23505');
+SELECT pg_temp.must_fail($$EXECUTE intent('j','u','e',repeat('c',64),6)$$,'23514');
+SELECT pg_temp.must_fail($$EXECUTE intent('j','u','e',repeat('b',64),2)$$,'23505');
 SELECT pg_temp.must_fail($$INSERT INTO telegram_deliveries VALUES ('i','u','2','2','42')$$,'23503');
 INSERT INTO telegram_deliveries VALUES ('i','u','1','1','42');
 SELECT pg_temp.must_fail($$UPDATE send_intents SET status='sending'$$,'P0001');
 SELECT pg_temp.must_fail($$UPDATE send_intents SET status='approved',draft_id='e'$$,'P0001');
 UPDATE send_intents SET status='approved';
 UPDATE send_intents SET status='sending';
+SELECT pg_temp.must_fail($$DELETE FROM accounts WHERE account_id='a'$$,'P0001');
+SAVEPOINT resolved;
+UPDATE send_intents SET status='sent';
+DELETE FROM accounts WHERE account_id='a';
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM send_intents) THEN
+    RAISE EXCEPTION 'Resolved intent did not cascade';
+  END IF;
+END $$;
+ROLLBACK TO resolved;
 UPDATE send_intents SET status='unknown';
+SELECT pg_temp.must_fail($$DELETE FROM accounts WHERE account_id='a'$$,'P0001');
 SELECT pg_temp.must_fail($$UPDATE send_intents SET status='sending'$$,'P0001');
-SELECT pg_temp.must_fail($$EXECUTE intent('j','u','d','l',1)$$,'23505');
+SELECT pg_temp.must_fail($$EXECUTE intent('j','u','d',repeat('c',64),1)$$,'23505');
 SELECT pg_temp.must_fail($$INSERT INTO send_intents(user_id,account_id,draft_id,content_hash,idempotency_key,pending_slot,created_at,expires_at)
-  VALUES ('u','a','e',repeat('a',64),'l',1,now()-interval '10 minutes',now())$$,'P0001');
+  VALUES ('u','a','e',repeat('a',64),repeat('c',64),1,now()-interval '10 minutes',now())$$,'P0001');
 ROLLBACK;

@@ -37,7 +37,7 @@ CREATE TABLE send_intents (
   account_id TEXT NOT NULL,
   draft_id TEXT NOT NULL CHECK (draft_id <> ''),
   content_hash TEXT NOT NULL CHECK (content_hash ~ '^[0-9a-f]{64}$'),
-  idempotency_key TEXT NOT NULL CHECK (idempotency_key <> ''),
+  idempotency_key TEXT NOT NULL CHECK (idempotency_key ~ '^[0-9a-f]{64}$'),
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN
     ('pending','approved','sending','sent','failed','unknown','rejected','expired')),
   pending_slot SMALLINT NOT NULL CHECK (pending_slot BETWEEN 1 AND 5),
@@ -59,6 +59,13 @@ CREATE INDEX send_expiry ON send_intents(expires_at) WHERE status IN ('pending',
 -- Identity and deadline are immutable. Never reclaim a sending or ambiguous attempt.
 CREATE FUNCTION guard_send_intent() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+  -- Account and user cascades must preserve unresolved submissions.
+  IF TG_OP = 'DELETE' THEN
+    IF OLD.status IN ('sending','unknown') THEN
+      RAISE EXCEPTION 'Cannot delete unresolved send intent';
+    END IF;
+    RETURN OLD;
+  END IF;
   IF TG_OP = 'INSERT' THEN
     IF NEW.status <> 'pending' OR NEW.created_at > clock_timestamp() THEN
       RAISE EXCEPTION 'Invalid initial send intent';
@@ -83,7 +90,7 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$;
-CREATE TRIGGER send_transition BEFORE INSERT OR UPDATE ON send_intents
+CREATE TRIGGER send_transition BEFORE INSERT OR UPDATE OR DELETE ON send_intents
   FOR EACH ROW EXECUTE FUNCTION guard_send_intent();
 
 CREATE TABLE telegram_deliveries (

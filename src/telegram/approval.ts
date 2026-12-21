@@ -19,11 +19,13 @@ export interface ApprovalChannel {
 }
 
 export interface ApprovalDecisionSink {
+  /** Recheck the exact approval, sender, private chat and callback message against the delivery. */
   onDecision(input: {
     approvalId: string;
     decision: "approve" | "reject";
     telegramUserId: string;
     chatId: string;
+    messageId: string;
   }): Promise<void>;
 }
 
