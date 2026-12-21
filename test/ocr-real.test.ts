@@ -13,7 +13,8 @@
  *
  * The block-font text is drawn large and plain, so these tests expect exact words back from Tesseract, but
  * a different Tesseract or language-data build may still misread one; compare with the raw output before
- * suspecting the service. They could not be run where the tools are missing, and are then reported skipped.
+ * suspecting the service. For example, raw Tesseract 5.3.0 reads the block-font word SCAN as SCAM, so the
+ * fixtures use PAGE instead. They could not be run where the tools are missing, and are then reported skipped.
  */
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,13 +39,13 @@ const words = (text: string): string => text.replace(/\s+/g, " ").trim().toUpper
 const ROTATED = [
   { text: "HELLO", rotate: 0 },
   { text: "WORLD", rotate: 90 },
-  { text: "SCAN", rotate: 180 },
+  { text: "PAGE", rotate: 180 },
   { text: "TEST", rotate: 270 },
 ] as const;
 
 describe("synthetic OCR documents", () => {
   it("draw only letters the block font has, as non-empty ink", () => {
-    for (const text of ["HELLO", "WORLD", "SCAN", "TEST", "SCAN TEST", "PAGE", "GOLD"]) {
+    for (const text of ["HELLO", "WORLD", "PAGE", "TEST", "PAGE TEST", "GOLD"]) {
       expect([...text].every((character) => FONT_CHARACTERS.includes(character))).toBe(true);
       expect(textCells(text).flat().some(Boolean)).toBe(true);
     }
@@ -120,33 +121,33 @@ describe.skipIf(!runnable)("offline OCR with the real tools", () => {
   });
 
   it("reads known text from an image", async () => {
-    const out = await service().recognize({ bytes: pngWithText("SCAN TEST") });
+    const out = await service().recognize({ bytes: pngWithText("PAGE TEST") });
     expect(out).toMatchObject({ format: "png", pagesTotal: 1, pagesProcessed: 1, truncated: false });
-    expect(words(out.text)).toContain("SCAN TEST");
+    expect(words(out.text)).toContain("PAGE TEST");
     expect(jobDirs()).toEqual([]);
   });
 
   it("reads known text from every page of a multi-page PDF, in order", async () => {
-    const bytes = pdfWithText([{ text: "HELLO" }, { text: "WORLD" }, { text: "SCAN" }]);
+    const bytes = pdfWithText([{ text: "HELLO" }, { text: "WORLD" }, { text: "PAGE" }]);
     const out = await service(5).recognize({ bytes });
     expect(out).toMatchObject({ format: "pdf", pagesTotal: 3, pagesProcessed: 3, truncated: false });
     const text = words(out.text);
     expect(text).toContain("HELLO");
     expect(text).toContain("WORLD");
-    expect(text).toContain("SCAN");
+    expect(text).toContain("PAGE");
     expect(text.indexOf("HELLO")).toBeLessThan(text.indexOf("WORLD"));
-    expect(text.indexOf("WORLD")).toBeLessThan(text.indexOf("SCAN"));
+    expect(text.indexOf("WORLD")).toBeLessThan(text.indexOf("PAGE"));
     expect(jobDirs()).toEqual([]);
   });
 
   it("reads only maxPages of a longer PDF and marks the result truncated", async () => {
-    const bytes = pdfWithText([{ text: "HELLO" }, { text: "WORLD" }, { text: "SCAN" }]);
+    const bytes = pdfWithText([{ text: "HELLO" }, { text: "WORLD" }, { text: "PAGE" }]);
     const out = await service(2).recognize({ bytes });
     expect(out).toMatchObject({ pagesTotal: 3, pagesProcessed: 2, truncated: true });
     const text = words(out.text);
     expect(text).toContain("HELLO");
     expect(text).toContain("WORLD");
-    expect(text).not.toContain("SCAN");
+    expect(text).not.toContain("PAGE");
     expect(jobDirs()).toEqual([]);
   });
 
