@@ -34,7 +34,8 @@ image yourself.
 
 ## Configuration
 
-`createOcrService(config, deps?)` takes an `OcrConfig`:
+`createOcrService(config, deps?)` takes an `OcrConfig`. `deps` is for tests and wiring: `runner` replaces the process
+runner, and `onCleanupFailure` receives [cleanup failures](#cleanup-failures):
 
 | Field | Meaning |
 | --- | --- |
@@ -86,8 +87,9 @@ Fixed internal caps: 16 KiB of captured stderr per tool (dropped, never returned
 1. **Arguments and input.** `bytes` is non-empty and at most `maxInputBytes`. Languages come from the
    allow-list (at most three). The type is decided **from the bytes** (PNG, JPEG, GIF, BMP, WebP, TIFF, PDF); a
    declared media type is never trusted. For an image the header is parsed and the declared width, height and
-   pixel count are checked against the limits. Multi-page TIFF and animated WebP are refused. All of this
-   happens before a slot, a directory or a process is used.
+   pixel count are checked against the limits. Multi-page TIFF and animated WebP are refused. A GIF is walked
+   block by block to its trailer (see [GIF](#gif)). All of this happens before a slot, a directory or a process
+   is used.
 2. **Slot.** At most `maxConcurrent` jobs run; up to `maxQueued` wait; a waiting job leaves the queue when
    its `AbortSignal` fires.
 3. **Readiness.** The needed binaries, the data directory and every requested `<lang>.traineddata` are checked
@@ -99,13 +101,33 @@ Fixed internal caps: 16 KiB of captured stderr per tool (dropped, never returned
    part of the output after the last `Pages:` line is parsed, because document metadata is attacker-controlled
    and can imitate a `Pages:` line. Every page to be read is planned **before anything is rendered**: the
    longest side and pixel count at the configured DPI must be within the limits, otherwise the whole file is
-   refused as `ocr_too_large`. Pages then go one at a time: `pdftoppm -png -gray -singlefile -scale-to <px>`
-   renders one page, the file is checked (regular file, not a link, size, PNG header, dimensions), `tesseract`
-   reads it and it is deleted. At most one rendered page exists on disk at a time.
+   refused as `ocr_too_large`. Pages then go one at a time:
+   `pdftoppm -png -gray -singlefile -cropbox -q -f N -l N -scale-to <px>` renders one page, the file is checked
+   (regular file, not a link, size, PNG header, dimensions), `tesseract` reads it and it is deleted. At most one
+   rendered page exists on disk at a time. **Before `tesseract` sees the render**, the size in its PNG header is
+   compared with the plan of that page (the longer side at most `scaleTo + 1`, the shorter side at most the
+   planned short side + 1, pixels at most the plan's pixels; orientation is ignored) and added to a running
+   total that must stay within `maxTotalPixels`. A page larger than planned, for example a media box rendered
+   where the crop box was planned, is `ocr_too_large` and never reaches `tesseract`. `-cropbox` makes `pdftoppm`
+   render the box whose size `pdfinfo` reports; the header check holds even if a Poppler version disagrees.
 7. **Output.** Tesseract output is decoded leniently, normalised (one newline style, control characters,
    bidirectional overrides and the byte order mark removed, blank runs collapsed) and cut at the text budget
    on a character boundary. Reading stops when the budget is used or the tool output overflows.
 8. **Cleanup.** The job directory is removed in a `finally`, after success, error, timeout and abort alike.
+   A failed removal is reported without content (see [Cleanup failures](#cleanup-failures)).
+9. **Last checks.** Cancellation and the deadline are checked after every tool response (including the last one
+   of an image or of the final PDF page) and again after the cleanup, so an abort or a deadline that passes
+   during the last tool or the cleanup yields `ocr_aborted` or `ocr_timeout`, never a result.
+
+### GIF
+
+The GIF is validated completely before any tool runs: header, screen descriptor, colour tables, every extension
+(with all its data sub-blocks) and the image block up to the trailer, which must be the last byte. Accepted: one
+frame. `ocr_unsupported`: a second image descriptor (animated or multi-image; Leptonica would decode them all).
+`ocr_invalid_input`: truncated data, an unterminated sub-block chain, an LZW code size outside 2 to 8, an unknown
+block, a missing trailer, bytes after the trailer. The size checked is the larger of the screen and the first
+image's offset plus size. LZW pixel data is not decoded here, so a structurally valid GIF with corrupt pixel data
+is left to the decoder.
 
 ### How tools are run
 
@@ -113,8 +135,18 @@ Fixed internal caps: 16 KiB of captured stderr per tool (dropped, never returned
 this environment: `PATH=/usr/bin:/bin`, `LC_ALL=C`, `LANG=C`, `OMP_THREAD_LIMIT=1`, `TESSDATA_PREFIX`, and
 `HOME`, `TMPDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME` all set to the job directory. The working directory is the
 job directory, stdin is closed, and the child is a process-group leader. On timeout, abort or stdout overflow
-the whole group is killed with `SIGKILL` (helpers included), and the runner settles even if the pipes never
-close. stdout is capped; stderr is capped and discarded.
+the whole group is killed with `SIGKILL` (helpers included), **also when the leader has already exited**: helpers
+it left behind are still members of the group (a group id is not reused while any member lives, and an empty
+group just answers `ESRCH`, which is ignored). If a helper keeps the pipes open after the tool exited, the group
+is killed when the pipe grace (0.5 s) is over. The runner settles even if the pipes never close. stdout is
+capped; stderr is capped and discarded. Helpers that moved to their own session or group are out of reach.
+
+### Cleanup failures
+
+If the job directory cannot be removed, the job's own result or error is unchanged, `service.cleanupFailures()`
+counts it and `deps.onCleanupFailure` is called once with `{ code: "ocr_cleanup_failed" }` and nothing else: no
+path, name, error text or content. A throwing callback is ignored. Wire it to a log line or a metric and run
+`sweepStaleOcrDirs` at startup; leftovers can hold the input and rendered pages of a document.
 
 ## Result and errors
 
@@ -168,8 +200,12 @@ Suggested wiring (not done here; the files are shared):
 - **Disk is bounded by the plan, not by a watchdog.** A rendered page is bounded by the validated pixel size
   and `maxRenderedBytes` is checked after the render; nothing polls the directory while `pdftoppm` runs.
 - **Concurrency is per process.** Several server replicas each have their own limiter.
-- **Page size is taken from `pdfinfo`.** `pdftoppm -scale-to` fixes the longest side, so a wrong report can
-  still not exceed `maxDimension` on that side. The rendered header is checked again afterwards.
+- **Page size is planned from `pdfinfo`, and the render is checked against the plan.** `pdftoppm -scale-to`
+  fixes the longest side and `-cropbox` aligns the rendered box with the reported one. The rendered PNG header
+  must fit the plan and the running pixel total before recognition, but only after `pdftoppm` has produced the
+  file: its own memory use while rendering is bounded by the plan and the timeout, not by a hard limit.
+- **Poppler behaviour was not run here.** The flags and the crop and rotation handling are exercised by the
+  optional real-tool tests, which need the tools and language data on the host.
 - **A page over the limits refuses the whole PDF**, rather than rendering it at a lower resolution. Large
   format scans need a higher `maxPixelsPerPage` and `maxDimension`.
 - **Encrypted PDFs** that need a password fail with `ocr_invalid_input`; passwords are never accepted.
@@ -183,4 +219,9 @@ Suggested wiring (not done here; the files are shared):
 binary as a stand-in tool, and one end-to-end test runs the production runner against shell-script stand-ins.
 `test/ocr-real.test.ts` runs against the real tools and is skipped unless `tesseract`, `pdfinfo` and
 `pdftoppm` are in the system directories and `OCR_TEST_TESSDATA_DIR` points to a directory with
-`eng.traineddata`. It generates blank documents and checks the pipeline, not recognition quality.
+`eng.traineddata`. Its documents are generated by `test/ocr-real-fixtures.ts` (a built-in block font, no fonts or
+files): an image with known text, a three-page PDF (also cut at `maxPages`), a four-page PDF with pages rotated
+by 0, 90, 180 and 270 degrees, and a page with a 1500 x 1500 pt media box cropped to the text. They check the
+recognised words, the Poppler flags (by running `pdfinfo` and `pdftoppm` directly with `renderArgs` and comparing
+the PNG header with the plan, rotation and crop aspect), truncation and cleanup. The generators themselves are
+checked by tests that always run. Skipped tests are reported by Vitest as skipped.

@@ -37,11 +37,55 @@ export function jpeg(width: number, height: number): Buffer {
   return pad(Buffer.concat([Buffer.from([0xff, 0xd8]), jfif, sof]));
 }
 
-export function gif(width: number, height: number, imageWidth = width, imageHeight = height): Buffer {
-  const screen = Buffer.concat([Buffer.from("GIF89a"), le16(width), le16(height), Buffer.from([0x00, 0, 0])]);
-  const extension = Buffer.from([0x21, 0xf9, 0x04, 0, 0, 0, 0, 0x00]); // graphic control extension
-  const descriptor = Buffer.concat([Buffer.from([0x2c]), le16(0), le16(0), le16(imageWidth), le16(imageHeight), Buffer.from([0])]);
-  return pad(Buffer.concat([screen, extension, descriptor]));
+export interface GifOptions {
+  /** Image frames. Default 1. */
+  frames?: number;
+  /** Colour table sizes (`2 << n` entries) for the global and the first local table. Default: none. */
+  globalTable?: number;
+  localTable?: number;
+  /** Extra extension blocks (comment, application, plain text) before the first frame. Default: a graphic control extension. */
+  extensions?: Buffer[];
+  /** Write the trailer. Default true. */
+  trailer?: boolean;
+  /** Bytes after the trailer. */
+  trailing?: Buffer;
+}
+
+/** A complete, well-formed GIF structure (the LZW data is a few arbitrary bytes: the module never decodes pixels). */
+export function gif(width: number, height: number, imageWidth = width, imageHeight = height, options: GifOptions = {}): Buffer {
+  const global = options.globalTable;
+  const screen = Buffer.concat([
+    Buffer.from("GIF89a"),
+    le16(width),
+    le16(height),
+    Buffer.from([global === undefined ? 0x00 : 0x80 | global, 0, 0]),
+    global === undefined ? Buffer.alloc(0) : Buffer.alloc(3 * (2 << global), 0x11),
+  ]);
+  const gce = Buffer.from([0x21, 0xf9, 0x04, 0, 0, 0, 0, 0x00]); // graphic control extension
+  const parts: Buffer[] = [screen, ...(options.extensions ?? [gce])];
+  const local = options.localTable;
+  for (let frame = 0; frame < (options.frames ?? 1); frame += 1) {
+    parts.push(
+      Buffer.concat([
+        Buffer.from([0x2c]),
+        le16(0),
+        le16(0),
+        le16(imageWidth),
+        le16(imageHeight),
+        Buffer.from([local === undefined || frame > 0 ? 0 : 0x80 | local]),
+        local === undefined || frame > 0 ? Buffer.alloc(0) : Buffer.alloc(3 * (2 << local), 0x22),
+        Buffer.from([2, 3, 0x4c, 0x01, 0x44, 0x00]), // LZW minimum code size, one data sub-block, terminator
+      ]),
+    );
+  }
+  if (options.trailer !== false) parts.push(Buffer.from([0x3b]));
+  if (options.trailing) parts.push(options.trailing);
+  return Buffer.concat(parts);
+}
+
+/** An extension block: introducer, label, data sub-blocks and the terminator. */
+export function gifExtension(label: number, ...blocks: Buffer[]): Buffer {
+  return Buffer.concat([Buffer.from([0x21, label]), ...blocks.map((block) => Buffer.concat([Buffer.from([block.length]), block])), Buffer.from([0])]);
 }
 
 export function bmp(width: number, height: number): Buffer {

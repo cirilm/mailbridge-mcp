@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { OcrError, type OcrErrorCode } from "../src/attachments/ocr-errors.js";
 import { detectOcrKind, imageExtension, isOcrMimeType, readImageInfo, type OcrImageFormat } from "../src/attachments/ocr-image.js";
-import { bmp, gif, jpeg, pdf, png, tiff, webp } from "./ocr-fixtures.js";
+import { bmp, gif, gifExtension, jpeg, pdf, png, tiff, webp } from "./ocr-fixtures.js";
 
 function codeOf(fn: () => unknown): OcrErrorCode {
   try {
@@ -82,6 +82,12 @@ describe("readImageInfo", () => {
     expect(readImageInfo(gif(10, 10, 60000, 50000), "gif")).toEqual({ format: "gif", width: 60000, height: 50000 });
   });
 
+  it("uses the first image's offset when it reaches past the screen", () => {
+    const shifted = gif(10, 10, 20, 20);
+    shifted.writeUInt16LE(5000, shifted.indexOf(0x2c, 13) + 1); // left offset of the first image
+    expect(readImageInfo(shifted, "gif")).toEqual({ format: "gif", width: 5020, height: 20 });
+  });
+
   it("finds the JPEG frame header after other segments", () => {
     const comment = Buffer.concat([Buffer.from([0xff, 0xfe, 0x00, 0x06]), Buffer.from("test")]);
     const base = jpeg(111, 222);
@@ -123,5 +129,69 @@ describe("readImageInfo", () => {
       expect(imageExtension(format)).not.toBe("txt");
       expect(imageExtension(format)).toMatch(/^[a-z]+$/);
     }
+  });
+});
+
+describe("readImageInfo for GIF", () => {
+  const info = (bytes: Buffer): unknown => readImageInfo(bytes, "gif");
+
+  it("accepts a complete single-frame GIF with colour tables and every kind of extension", () => {
+    const extensions = [
+      gifExtension(0xf9, Buffer.from([0, 0, 0, 0])),
+      gifExtension(0xfe, Buffer.from("a comment")),
+      gifExtension(0xff, Buffer.from("NETSCAPE2.0"), Buffer.from([1, 0, 0])),
+      gifExtension(0x01, Buffer.alloc(12), Buffer.from("text")),
+    ];
+    expect(info(gif(30, 20, 30, 20, { globalTable: 3, localTable: 2, extensions }))).toEqual({ format: "gif", width: 30, height: 20 });
+    expect(info(gif(30, 20, 30, 20, { globalTable: 7 }))).toEqual({ format: "gif", width: 30, height: 20 });
+    expect(info(gif(30, 20, 30, 20, { extensions: [] }))).toEqual({ format: "gif", width: 30, height: 20 });
+  });
+
+  it("accepts an extension between the frame and the trailer", () => {
+    const complete = gif(30, 20);
+    const withTail = Buffer.concat([complete.subarray(0, complete.length - 1), gifExtension(0xfe, Buffer.from("end")), Buffer.from([0x3b])]);
+    expect(info(withTail)).toEqual({ format: "gif", width: 30, height: 20 });
+  });
+
+  it("refuses a second frame as unsupported, however the file ends afterwards", () => {
+    for (const frames of [2, 3]) expect(codeOf(() => readImageInfo(gif(30, 20, 30, 20, { frames }), "gif"))).toBe("ocr_unsupported");
+    expect(codeOf(() => readImageInfo(gif(30, 20, 30, 20, { frames: 2, trailer: false }), "gif"))).toBe("ocr_unsupported");
+    // The second frame hides behind a long extension chain and a local colour table.
+    const hidden = gif(30, 20, 30, 20, { frames: 2, localTable: 7, extensions: [gifExtension(0xfe, Buffer.alloc(255, 0x41))] });
+    expect(codeOf(() => readImageInfo(hidden, "gif"))).toBe("ocr_unsupported");
+  });
+
+  it("refuses every truncation of a complete GIF as invalid input", () => {
+    const complete = gif(30, 20, 30, 20, { globalTable: 1, localTable: 1, extensions: [gifExtension(0xfe, Buffer.from("hi")), gifExtension(0xf9, Buffer.from([0, 0, 0, 0]))] });
+    expect(info(complete)).toEqual({ format: "gif", width: 30, height: 20 });
+    for (let length = 0; length < complete.length; length += 1) {
+      expect(codeOf(() => readImageInfo(complete.subarray(0, length), "gif")), `cut at ${length}`).toBe("ocr_invalid_input");
+    }
+  });
+
+  it("refuses a missing trailer, data after the trailer and trailing garbage", () => {
+    expect(codeOf(() => readImageInfo(gif(30, 20, 30, 20, { trailer: false }), "gif"))).toBe("ocr_invalid_input");
+    expect(codeOf(() => readImageInfo(gif(30, 20, 30, 20, { trailing: Buffer.from([0]) }), "gif"))).toBe("ocr_invalid_input");
+    // A second GIF appended after the trailer is not read either.
+    expect(codeOf(() => readImageInfo(gif(30, 20, 30, 20, { trailing: gif(30, 20) }), "gif"))).toBe("ocr_invalid_input");
+  });
+
+  it("refuses an unknown block, a bad LZW code size and an unterminated sub-block chain", () => {
+    const complete = gif(30, 20);
+    const frame = complete.indexOf(0x2c, 13);
+    const unknownBlock = Buffer.from(complete);
+    unknownBlock[frame] = 0x99;
+    expect(codeOf(() => readImageInfo(unknownBlock, "gif"))).toBe("ocr_invalid_input");
+    for (const size of [0, 1, 9, 255]) {
+      const badCode = Buffer.from(complete);
+      badCode[frame + 10] = size;
+      expect(codeOf(() => readImageInfo(badCode, "gif")), `code size ${size}`).toBe("ocr_invalid_input");
+    }
+    const endless = Buffer.concat([complete.subarray(0, frame + 11), Buffer.from([0xff]), Buffer.alloc(10, 1)]);
+    expect(codeOf(() => readImageInfo(endless, "gif"))).toBe("ocr_invalid_input");
+  });
+
+  it("refuses a GIF whose image has zero size", () => {
+    expect(codeOf(() => readImageInfo(gif(0, 0, 0, 0), "gif"))).toBe("ocr_invalid_input");
   });
 });

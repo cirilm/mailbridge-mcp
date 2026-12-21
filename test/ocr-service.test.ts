@@ -119,6 +119,10 @@ describe("input validation, before anything runs", () => {
     ["an image wider than the dimension limit", png(8001, 10), "ocr_too_large"],
     ["an image over the pixel limit", png(5000, 5000), "ocr_too_large"],
     ["a gif whose first image exceeds the limits", gif(10, 10, 9000, 9000), "ocr_too_large"],
+    ["a gif with a second frame", gif(10, 10, 10, 10, { frames: 2 }), "ocr_unsupported"],
+    ["a gif cut off inside its image data", gif(10, 10).subarray(0, 30), "ocr_invalid_input"],
+    ["a gif without a trailer", gif(10, 10, 10, 10, { trailer: false }), "ocr_invalid_input"],
+    ["a gif with data after its trailer", gif(10, 10, 10, 10, { trailing: Buffer.from("tail") }), "ocr_invalid_input"],
     ["a multi-page tiff", tiff(10, 10, { nextIfd: 100 }), "ocr_unsupported"],
     ["an animated webp", webp("VP8X", 10, 10, true), "ocr_unsupported"],
   ] as const)("refuses %s", async (_name, bytes, code) => {
@@ -181,8 +185,8 @@ describe("PDFs", () => {
     const input = join(cwd, "input.pdf");
     expect((calls[0] as (typeof calls)[number]).command.args).toEqual([input]);
     expect((calls[1] as (typeof calls)[number]).command.args).toEqual(["-f", "1", "-l", "3", input]);
-    expect((calls[2] as (typeof calls)[number]).command.args).toEqual(["-png", "-gray", "-singlefile", "-q", "-f", "1", "-l", "1", "-scale-to", "2339", input, join(cwd, "page")]);
-    expect((calls[4] as (typeof calls)[number]).command.args.slice(5, 8)).toEqual(["2", "-l", "2"]);
+    expect((calls[2] as (typeof calls)[number]).command.args).toEqual(["-png", "-gray", "-singlefile", "-cropbox", "-q", "-f", "1", "-l", "1", "-scale-to", "2339", input, join(cwd, "page")]);
+    expect((calls[4] as (typeof calls)[number]).command.args.slice(5, 9)).toEqual(["-f", "2", "-l", "2"]);
     expect((calls[3] as (typeof calls)[number]).command.args[0]).toBe(join(cwd, "page.png"));
     // Exactly one rendered page exists while tesseract runs, and it is removed before the next page.
     expect(seen).toEqual([["input.pdf", "page.png"], ["input.pdf", "page.png"], ["input.pdf", "page.png"]]);
@@ -217,6 +221,39 @@ describe("PDFs", () => {
     expect(install.jobDirs()).toEqual([]);
     const pixels = setup({ pages: 1, rendered: () => ({ width: 7000, height: 7000 }) });
     expect(await codeOf(pixels.service.recognize({ bytes: pdf() }))).toBe("ocr_too_large");
+  });
+
+  it("refuses a rendered page larger than its plan before tesseract sees it, within the global limits", async () => {
+    // Within maxDimension and maxPixelsPerPage, but beyond the A4 plan (2340 x 1655 at most).
+    for (const dims of [{ width: 3000, height: 3000 }, { width: 2339, height: 2339 }, { width: 1654, height: 2400 }]) {
+      const { service, calls, install } = setup({ pages: 1, rendered: () => dims });
+      expect(await codeOf(service.recognize({ bytes: pdf() }))).toBe("ocr_too_large");
+      expect(calls.some((c) => c.tool === "tesseract")).toBe(false);
+      expect(install.jobDirs()).toEqual([]);
+    }
+  });
+
+  it("refuses the media box when pdfinfo reported a small crop box", async () => {
+    // pdfinfo: 200 x 100 pt (the crop box). A renderer that ignored the crop box would produce the 1200 x 1200 pt media box.
+    const mismatch = setup({
+      pages: 1,
+      size: { width: 200, height: 100 },
+      rendered: () => ({ width: Math.ceil((1200 * 200) / 72), height: Math.ceil((1200 * 200) / 72) }),
+    });
+    expect(await codeOf(mismatch.service.recognize({ bytes: pdf() }))).toBe("ocr_too_large");
+    expect(mismatch.calls.some((c) => c.tool === "tesseract")).toBe(false);
+    expect(mismatch.install.jobDirs()).toEqual([]);
+
+    // The same document rendered from its crop box (556 x 278) is read.
+    const ok = setup({ pages: 1, size: { width: 200, height: 100 } });
+    expect(await ok.service.recognize({ bytes: pdf() })).toMatchObject({ pagesProcessed: 1, truncated: false });
+    expect((ok.calls.find((c) => c.tool === "pdftoppm") as (typeof ok.calls)[number]).command.args).toContain("-cropbox");
+  });
+
+  it("accepts a rotated page whatever orientation the renderer produced", async () => {
+    // pdfinfo reports a landscape page; the render is portrait (or the other way round). Only the sides matter.
+    const { service } = setup({ pages: 1, size: { width: 842, height: 595 }, rendered: () => ({ width: 1654, height: 2339 }) });
+    expect(await service.recognize({ bytes: pdf() })).toMatchObject({ pagesProcessed: 1 });
   });
 
   it("refuses a rendered page file that is too big, missing, a link or not a PNG", async () => {
@@ -378,6 +415,92 @@ describe("failures, abort and cleanup", () => {
     expect(install.jobDirs()).toEqual([]);
   });
 
+  describe("cancellation and deadline after the last tool and after cleanup", () => {
+    const answerAfter = (action: () => void, text = "text") => () => (action(), result(text));
+
+    it("drops a single-image result when the abort fires during the last tool", async () => {
+      const controller = new AbortController();
+      const { service, install } = setup({ override: { tesseract: answerAfter(() => controller.abort()) } });
+      expect(await codeOf(service.recognize({ bytes: png(10, 10), signal: controller.signal }))).toBe("ocr_aborted");
+      expect(install.jobDirs()).toEqual([]);
+    });
+
+    it("drops the result of the final PDF page when the abort fires during its recognition", async () => {
+      const controller = new AbortController();
+      const { service, calls, install } = setup({
+        pages: 3,
+        override: { tesseract: (_command, call) => (call === 3 ? (controller.abort(), result("last page")) : result(`page ${call}`)) },
+      });
+      expect(await codeOf(service.recognize({ bytes: pdf(), signal: controller.signal }))).toBe("ocr_aborted");
+      expect(calls.filter((c) => c.tool === "tesseract")).toHaveLength(3);
+      expect(install.jobDirs()).toEqual([]);
+    });
+
+    it("drops the result when the abort fires during the final render of a one-page PDF", async () => {
+      const controller = new AbortController();
+      const { service, calls } = setup({
+        pages: 1,
+        override: {
+          pdftoppm: (command) => (writeFileSync(`${command.args.at(-1)}.png`, png(100, 100)), controller.abort(), result()),
+        },
+      });
+      expect(await codeOf(service.recognize({ bytes: pdf(), signal: controller.signal }))).toBe("ocr_aborted");
+      expect(calls.some((c) => c.tool === "tesseract")).toBe(false);
+    });
+
+    it("drops a single-image result when the deadline passes during the last tool", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const { service, install } = setup({ override: { tesseract: answerAfter(() => vi.setSystemTime(Date.now() + 1_500)) } }, { timeoutMs: 1_000, deadlineMs: 1_000 });
+      expect(await codeOf(service.recognize({ bytes: png(10, 10) }))).toBe("ocr_timeout");
+      expect(install.jobDirs()).toEqual([]);
+    });
+
+    it("drops the result of the final PDF page when the deadline passes during its recognition", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const { service, calls } = setup(
+        { pages: 2, override: { tesseract: (_command, call) => (call === 2 ? (vi.setSystemTime(Date.now() + 5_000), result("late")) : result("on time")) } },
+        { timeoutMs: 4_000, deadlineMs: 4_000 },
+      );
+      expect(await codeOf(service.recognize({ bytes: pdf() }))).toBe("ocr_timeout");
+      expect(calls.filter((c) => c.tool === "tesseract")).toHaveLength(2);
+    });
+
+    it("drops the result when the abort fires only after the cleanup, for an image and for the last PDF page", async () => {
+      for (const [bytes, pages] of [[png(10, 10), 1], [pdf(), 2]] as const) {
+        let started = false;
+        const { service, install } = setup({ pages, override: { tesseract: () => ((started = true), result("text")) } });
+        // The signal reads as aborted only once the job directory is gone, i.e. after the cleanup finished.
+        const signal = new AbortController().signal;
+        Object.defineProperty(signal, "aborted", { get: () => started && install.jobDirs().length === 0 });
+        expect(await codeOf(service.recognize({ bytes, signal }))).toBe("ocr_aborted");
+        expect(install.jobDirs()).toEqual([]);
+      }
+    });
+
+    it("drops the result when the deadline passes only during the cleanup", async () => {
+      for (const [bytes, pages] of [[png(10, 10), 1], [pdf(), 2]] as const) {
+        let started = false;
+        const { service, install } = setup({ pages, override: { tesseract: () => ((started = true), result("text")) } }, { timeoutMs: 1_000, deadlineMs: 1_000 });
+        const realNow = Date.now.bind(Date);
+        const spy = vi.spyOn(Date, "now").mockImplementation(() => realNow() + (started && install.jobDirs().length === 0 ? 60_000 : 0));
+        try {
+          expect(await codeOf(service.recognize({ bytes }))).toBe("ocr_timeout");
+        } finally {
+          spy.mockRestore();
+        }
+        expect(install.jobDirs()).toEqual([]);
+      }
+    });
+
+    it("still returns the result when nothing was cancelled and the deadline held", async () => {
+      const controller = new AbortController();
+      const { service } = setup({ pages: 2 });
+      expect(await service.recognize({ bytes: pdf(), signal: controller.signal })).toMatchObject({ pagesProcessed: 2, truncated: false });
+    });
+  });
+
   it("passes the signal to every tool", async () => {
     const controller = new AbortController();
     const { service, calls } = setup({ pages: 1 });
@@ -404,6 +527,85 @@ describe("failures, abort and cleanup", () => {
     // After that the deadline is spent, so the second page's renderer is never started.
     expect(timeouts).toEqual([4_000, 3_500, 2_000, 500]);
     expect(install.jobDirs()).toEqual([]);
+  });
+});
+
+describe("cleanup failure reporting", () => {
+  const stuckDirs: string[] = [];
+  afterEach(() => {
+    for (const dir of stuckDirs.splice(0)) {
+      try {
+        chmodSync(dir, 0o700);
+      } catch {
+        // already gone
+      }
+    }
+  });
+
+  /** A tesseract stand-in that leaves a read-only directory with a file behind, so removing the job directory fails. */
+  const leavesUndeletable = (command: { cwd: string }) => {
+    const stuck = join(command.cwd, "stuck");
+    mkdirSync(stuck);
+    writeFileSync(join(stuck, "scan-fragment.txt"), "private text");
+    chmodSync(stuck, 0o500);
+    stuckDirs.push(stuck);
+    return result("recognised");
+  };
+  const itRuns = it.skipIf(process.getuid?.() === 0); // root removes read-only directories anyway
+
+  itRuns("reports a job directory that could not be removed, with a fixed code and nothing else", async () => {
+    const install = fakeInstall();
+    installs.push(install);
+    const events: unknown[] = [];
+    const service = createOcrService(install.config, {
+      runner: fakeRunner({ override: { tesseract: leavesUndeletable } }).runner,
+      onCleanupFailure: (event) => events.push(event),
+    });
+    expect(service.cleanupFailures()).toBe(0);
+    const out = await service.recognize({ bytes: png(10, 10) });
+    expect(out.text).toBe("recognised"); // the recognised text is still returned
+    expect(events).toEqual([{ code: "ocr_cleanup_failed" }]);
+    expect(service.cleanupFailures()).toBe(1);
+    const dump = JSON.stringify(events);
+    expect(dump).not.toContain(install.root);
+    expect(dump).not.toMatch(/mbocr|stuck|scan-fragment|private/);
+    // The leftover is only what the failed removal could not delete; the stale sweep can take it later.
+    expect(install.jobDirs()).toHaveLength(1);
+  });
+
+  itRuns("reports the failure when the job also failed, and keeps the job's own error", async () => {
+    const install = fakeInstall();
+    installs.push(install);
+    const events: unknown[] = [];
+    const service = createOcrService(install.config, {
+      runner: fakeRunner({ override: { tesseract: (command) => (leavesUndeletable(command), result("", 1)) } }).runner,
+      onCleanupFailure: (event) => events.push(event),
+    });
+    expect(await codeOf(service.recognize({ bytes: png(10, 10) }))).toBe("ocr_failed");
+    expect(events).toEqual([{ code: "ocr_cleanup_failed" }]);
+  });
+
+  itRuns("is not affected by a callback that throws", async () => {
+    const install = fakeInstall();
+    installs.push(install);
+    const service = createOcrService(install.config, {
+      runner: fakeRunner({ override: { tesseract: leavesUndeletable } }).runner,
+      onCleanupFailure: () => {
+        throw new Error("/secret/path from the logger");
+      },
+    });
+    expect((await service.recognize({ bytes: png(10, 10) })).text).toBe("recognised");
+    expect(service.cleanupFailures()).toBe(1);
+  });
+
+  it("reports nothing when the cleanup succeeds", async () => {
+    const install = fakeInstall();
+    installs.push(install);
+    const events: unknown[] = [];
+    const service = createOcrService(install.config, { runner: fakeRunner().runner, onCleanupFailure: (event) => events.push(event) });
+    await service.recognize({ bytes: png(10, 10) });
+    expect(events).toEqual([]);
+    expect(service.cleanupFailures()).toBe(0);
   });
 });
 

@@ -3,7 +3,8 @@
  * image would be once decoded. Nothing here decodes pixels, runs a tool or touches the file system.
  *
  * Only the bytes decide the type; a declared media type is never trusted. Images with several frames or
- * pages are refused where the OCR engine would otherwise read them all (multi-page TIFF, animated WebP).
+ * pages are refused where the OCR engine would otherwise read them all (multi-page TIFF, animated WebP,
+ * multi-frame GIF).
  */
 import { OcrError } from "./ocr-errors.js";
 
@@ -135,32 +136,64 @@ function readJpeg(b: Uint8Array): OcrImageInfo {
   throw new OcrError("ocr_invalid_input");
 }
 
+/** Walks data sub-blocks (a size byte, that many bytes, ... ended by a zero size) and returns the offset after them. */
+function skipSubBlocks(b: Uint8Array, start: number): number {
+  let offset = start;
+  for (;;) {
+    need(b, offset + 1);
+    const size = b[offset] as number;
+    offset += 1;
+    if (size === 0) return offset;
+    need(b, offset + size);
+    offset += size;
+  }
+}
+
+/**
+ * Walks the whole GIF structure: header, screen descriptor, colour tables, every extension and image block
+ * with its data sub-blocks, up to the trailer, which must be the last byte. A single frame is accepted; a
+ * second image descriptor is `ocr_unsupported` (the engine would decode every frame); a truncated stream,
+ * a missing trailer, data after the trailer or an unknown block is `ocr_invalid_input`. LZW data itself is
+ * not decoded, so a file with a well-formed structure but corrupt pixel data is left to the decoder.
+ */
 function readGif(b: Uint8Array): OcrImageInfo {
   need(b, 13);
   let width = u16le(b, 6);
   let height = u16le(b, 8);
   const flags = b[10] as number;
   let offset = 13 + (flags & 0x80 ? 3 * (1 << ((flags & 0x07) + 1)) : 0);
-  // The first image descriptor can declare more than the logical screen. Use the larger of the two.
-  while (offset < b.length) {
+  need(b, offset);
+  let frames = 0;
+  for (;;) {
+    need(b, offset + 1);
     const block = b[offset] as number;
-    if (block === 0x2c) {
-      need(b, offset + 10);
-      width = Math.max(width, u16le(b, offset + 5));
-      height = Math.max(height, u16le(b, offset + 7));
+    if (block === 0x3b) {
+      offset += 1;
       break;
     }
     if (block === 0x21) {
-      offset += 2; // introducer and label
-      while (offset < b.length) {
-        const size = b[offset] as number;
-        offset += 1 + size;
-        if (size === 0) break;
-      }
-      continue;
+      need(b, offset + 2);
+      offset = skipSubBlocks(b, offset + 2); // introducer, label, then the data sub-blocks
+    } else if (block === 0x2c) {
+      if (frames > 0) throw new OcrError("ocr_unsupported"); // a second frame: animated or multi-image
+      need(b, offset + 10);
+      // The first image can declare more than the logical screen. Use the larger extent.
+      const left = u16le(b, offset + 1);
+      const top = u16le(b, offset + 3);
+      width = Math.max(width, u16le(b, offset + 5), left + u16le(b, offset + 5));
+      height = Math.max(height, u16le(b, offset + 7), top + u16le(b, offset + 7));
+      const local = b[offset + 9] as number;
+      offset += 10 + (local & 0x80 ? 3 * (1 << ((local & 0x07) + 1)) : 0);
+      need(b, offset + 1);
+      const minCodeSize = b[offset] as number;
+      if (minCodeSize < 2 || minCodeSize > 8) throw new OcrError("ocr_invalid_input");
+      offset = skipSubBlocks(b, offset + 1);
+      frames += 1;
+    } else {
+      throw new OcrError("ocr_invalid_input"); // garbage where a block should start
     }
-    throw new OcrError("ocr_invalid_input"); // trailer or garbage before any image
   }
+  if (frames === 0 || offset !== b.length) throw new OcrError("ocr_invalid_input"); // no image, or data after the trailer
   return checked("gif", width, height);
 }
 

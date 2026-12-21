@@ -4,8 +4,9 @@
  * `spawnRunner` is the production runner; tests inject their own `OcrRunner`. It starts one tool with an
  * argument array (`shell: false`), an explicit environment, no stdin, its own process group, a timeout and
  * hard caps on captured stdout and stderr. When the time is up, the caller aborts or the stdout cap is
- * exceeded, the whole process group is killed, so helpers a tool started die with it. The result never
- * contains stderr text for the caller to surface, and errors carry only a fixed code.
+ * exceeded, the whole process group is killed (also when the leader has already exited, so helpers it left
+ * behind die too). The result never contains stderr text for the caller to surface, and errors carry only a
+ * fixed code.
  *
  * POSIX only (process groups). Resource limits other than time, output size and the pre-validated page size
  * are not available from Node: run the server in a container or service unit with memory and CPU limits.
@@ -122,12 +123,23 @@ export const spawnRunner: OcrRunner = (command) =>
       });
     };
 
-    /** Kills the process group while the leader is alive, so a recycled group id is never signalled. */
+    /**
+     * Kills the whole process group, also when the leader has already exited: helpers it left behind are
+     * members of the group and can still be running (and holding the pipes). A group id is not reused by the
+     * system while any member lives, and once the group is empty the signal fails with ESRCH, which is
+     * ignored. Only when the group cannot be signalled and the leader is still running is the leader killed
+     * directly.
+     */
     const killGroup = (): void => {
-      if (exited || child.pid === undefined) return;
+      if (child.pid === undefined) return;
+      let signalled = false;
       try {
         process.kill(-child.pid, "SIGKILL");
+        signalled = true;
       } catch {
+        // The group is empty or gone.
+      }
+      if (!signalled && !exited) {
         try {
           child.kill("SIGKILL");
         } catch {
@@ -135,7 +147,7 @@ export const spawnRunner: OcrRunner = (command) =>
         }
       }
       // If the exit is never reported, do not hang: settle with the reason we have.
-      if (!graceTimer) graceTimer = setTimeout(finish, KILL_GRACE_MS);
+      if (!exited && !graceTimer) graceTimer = setTimeout(finish, KILL_GRACE_MS);
     };
 
     function onAbort(): void {
@@ -181,8 +193,14 @@ export const spawnRunner: OcrRunner = (command) =>
     child.on("exit", (code) => {
       exited = true;
       exitCode = code;
-      // Normally "close" follows at once. A helper that kept the pipes open must not hold the job.
-      if (!graceTimer) graceTimer = setTimeout(finish, PIPE_GRACE_MS);
+      // Normally "close" follows at once. A helper that kept the pipes open must not hold the job: when the
+      // grace is over, the group (which may still hold such a helper) is killed and the job settles.
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => {
+          killGroup();
+          finish();
+        }, PIPE_GRACE_MS);
+      }
     });
     child.on("close", finish);
   });

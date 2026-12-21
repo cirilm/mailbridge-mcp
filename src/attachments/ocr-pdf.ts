@@ -59,7 +59,11 @@ export function parsePdfInfo(output: string, lastRequestedPage: number): PdfInfo
 export interface PagePlan {
   /** Pixels of the longest side; passed to `pdftoppm -scale-to`, which keeps the aspect ratio whatever the rotation. */
   scaleTo: number;
-  /** The most pixels the rendered page can have (with one pixel of rounding on each side). */
+  /** The most pixels the longer side of the rendered page can have (one pixel of rounding). */
+  maxLongPx: number;
+  /** The most pixels the shorter side of the rendered page can have (one pixel of rounding). */
+  maxShortPx: number;
+  /** The most pixels the rendered page can have: `maxLongPx * maxShortPx`. */
   pixels: number;
 }
 
@@ -80,7 +84,39 @@ export function planPage(size: PdfPageSize, limits: Pick<OcrLimits, "dpi" | "max
   const scaleTo = Math.max(1, Math.ceil((longPts * limits.dpi) / 72));
   const shortPx = Math.max(1, Math.ceil((shortPts * limits.dpi) / 72));
   if (scaleTo + 1 > limits.maxDimension) throw new OcrError("ocr_too_large");
-  const pixels = (scaleTo + 1) * (shortPx + 1);
+  const maxLongPx = scaleTo + 1;
+  const maxShortPx = shortPx + 1;
+  const pixels = maxLongPx * maxShortPx;
   if (pixels > limits.maxPixelsPerPage) throw new OcrError("ocr_too_large");
-  return { scaleTo, pixels };
+  return { scaleTo, maxLongPx, maxShortPx, pixels };
+}
+
+/**
+ * The `pdftoppm` arguments that render one page. `-cropbox` makes the renderer use the page's crop box, which
+ * is the box `pdfinfo` reports the size of; without it Poppler renders the media box, which can be far larger
+ * than the planned size. The rotation is applied by both tools, and the orientation does not matter to
+ * `-scale-to`, which fixes the longer side. `checkRenderedPage` verifies the result either way.
+ */
+export function renderArgs(input: string, target: string, page: number, scaleTo: number): string[] {
+  return ["-png", "-gray", "-singlefile", "-cropbox", "-q", "-f", String(page), "-l", String(page), "-scale-to", String(scaleTo), input, target];
+}
+
+/**
+ * Checks the size a rendered page really has (read from the PNG header) against its plan and the running
+ * total of pixels already accepted for this document. Returns the new total. Orientation is ignored: only the
+ * longer and the shorter side are compared. Throws `ocr_too_large` for a page larger than planned, for example
+ * a media box rendered where the crop box was planned, or for a total over `maxTotalPixels`.
+ */
+export function checkRenderedPage(
+  rendered: { width: number; height: number },
+  plan: PagePlan,
+  pixelsSoFar: number,
+  limits: Pick<OcrLimits, "maxTotalPixels">,
+): number {
+  const long = Math.max(rendered.width, rendered.height);
+  const short = Math.min(rendered.width, rendered.height);
+  if (long > plan.maxLongPx || short > plan.maxShortPx || rendered.width * rendered.height > plan.pixels) throw new OcrError("ocr_too_large");
+  const total = pixelsSoFar + rendered.width * rendered.height;
+  if (total > limits.maxTotalPixels) throw new OcrError("ocr_too_large");
+  return total;
 }

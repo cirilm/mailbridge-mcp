@@ -3,7 +3,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { OcrError, type OcrErrorCode } from "../src/attachments/ocr-errors.js";
-import { parsePdfInfo, planPage } from "../src/attachments/ocr-pdf.js";
+import { checkRenderedPage, parsePdfInfo, planPage, renderArgs } from "../src/attachments/ocr-pdf.js";
 
 function codeOf(fn: () => unknown): OcrErrorCode {
   try {
@@ -82,6 +82,11 @@ describe("planPage", () => {
     expect(plan.pixels).toBe((2339 + 1) * (1654 + 1));
   });
 
+  it("records the largest long and short side a render of the plan may have", () => {
+    expect(planPage({ widthPts: 595.276, heightPts: 841.89 }, limits)).toMatchObject({ maxLongPx: 2340, maxShortPx: 1655 });
+    expect(planPage({ widthPts: 841.89, heightPts: 595.276 }, limits)).toMatchObject({ maxLongPx: 2340, maxShortPx: 1655 });
+  });
+
   it("refuses a page whose rendering would exceed the pixel limit, before rendering", () => {
     // A1 at 200 dpi is about 6623 x 9362 pixels.
     expect(codeOf(() => planPage({ widthPts: 1683, heightPts: 2384 }, limits))).toBe("ocr_too_large");
@@ -101,5 +106,39 @@ describe("planPage", () => {
 
   it("plans a tiny page with at least one pixel", () => {
     expect(planPage({ widthPts: 0.01, heightPts: 0.01 }, limits).scaleTo).toBe(1);
+  });
+});
+
+describe("renderArgs", () => {
+  it("renders one page from its crop box at the planned size", () => {
+    expect(renderArgs("/job/input.pdf", "/job/page", 3, 2339)).toEqual(["-png", "-gray", "-singlefile", "-cropbox", "-q", "-f", "3", "-l", "3", "-scale-to", "2339", "/job/input.pdf", "/job/page"]);
+  });
+});
+
+describe("checkRenderedPage", () => {
+  const limits = { dpi: 200, maxDimension: 8000, maxPixelsPerPage: 16_000_000 };
+  const a4 = planPage({ widthPts: 595.276, heightPts: 841.89 }, limits);
+  const budget = { maxTotalPixels: 64_000_000 };
+
+  it("accepts the planned size, a smaller page, either orientation and the rounding pixel", () => {
+    expect(checkRenderedPage({ width: 1654, height: 2339 }, a4, 0, budget)).toBe(1654 * 2339);
+    expect(checkRenderedPage({ width: 2339, height: 1654 }, a4, 0, budget)).toBe(1654 * 2339);
+    expect(checkRenderedPage({ width: 2340, height: 1655 }, a4, 0, budget)).toBe(2340 * 1655);
+    expect(checkRenderedPage({ width: 100, height: 100 }, a4, 10, budget)).toBe(10_010);
+  });
+
+  it("refuses a page larger than planned on either side, even within the global limits", () => {
+    // A media box rendered where the crop box was planned.
+    expect(codeOf(() => checkRenderedPage({ width: 2778, height: 2778 }, a4, 0, budget))).toBe("ocr_too_large");
+    expect(codeOf(() => checkRenderedPage({ width: 1654, height: 2341 }, a4, 0, budget))).toBe("ocr_too_large");
+    expect(codeOf(() => checkRenderedPage({ width: 1656, height: 2339 }, a4, 0, budget))).toBe("ocr_too_large");
+    // Square: the long side is within the plan, the short side is not.
+    expect(codeOf(() => checkRenderedPage({ width: 2339, height: 2339 }, a4, 0, budget))).toBe("ocr_too_large");
+  });
+
+  it("refuses a page that takes the document over the pixel budget", () => {
+    const small = { maxTotalPixels: 5_000_000 };
+    expect(checkRenderedPage({ width: 1654, height: 2339 }, a4, 1_000_000, small)).toBe(1_000_000 + 1654 * 2339);
+    expect(codeOf(() => checkRenderedPage({ width: 1654, height: 2339 }, a4, 1_200_000, small))).toBe("ocr_too_large");
   });
 });

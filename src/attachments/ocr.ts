@@ -30,7 +30,7 @@ import {
   type OcrLimits,
   type ResolvedOcrConfig,
 } from "./ocr-limits.js";
-import { parsePdfInfo, planPage } from "./ocr-pdf.js";
+import { checkRenderedPage, parsePdfInfo, planPage, renderArgs, type PagePlan } from "./ocr-pdf.js";
 import { spawnRunner, type OcrCommandResult, type OcrRunner } from "./ocr-runner.js";
 import { extractText } from "./text.js";
 
@@ -85,12 +85,27 @@ export interface OcrService {
   supportsMimeType(mimeType: string): boolean;
   /** Read-only check that the tools, language data and temp directory are usable. For startup logging. */
   status(): Promise<OcrStatus>;
+  /** How many job directories could not be removed since this service was created. */
+  cleanupFailures(): number;
   recognize(request: OcrRequest): Promise<OcrResult>;
+}
+
+/**
+ * Reported when the private job directory could not be removed. It carries a fixed code and nothing else: no
+ * path, no file name, no error text, no content. `sweepStaleOcrDirs` removes what is left on its next run.
+ */
+export interface OcrCleanupFailure {
+  code: "ocr_cleanup_failed";
 }
 
 export interface OcrDeps {
   /** Test seam. Default: `spawnRunner`. */
   runner?: OcrRunner;
+  /**
+   * Called (at most once per job) when a job directory could not be removed. Wire it to a content-free log
+   * line or metric. An exception thrown by the callback is ignored.
+   */
+  onCleanupFailure?: (event: OcrCleanupFailure) => void;
 }
 
 /** Capture caps of the tools. */
@@ -106,6 +121,15 @@ export function createOcrService(config: OcrConfig, deps: OcrDeps = {}): OcrServ
   const resolved = resolveOcrConfig(config);
   const runner = deps.runner ?? spawnRunner;
   const limiter = new Limiter(resolved.limits.maxConcurrent, resolved.limits.maxQueued);
+  let cleanupFailures = 0;
+  const reportCleanupFailure = (): void => {
+    cleanupFailures += 1;
+    try {
+      deps.onCleanupFailure?.({ code: "ocr_cleanup_failed" });
+    } catch {
+      // A failing callback must not change the outcome of the job.
+    }
+  };
 
   return {
     limits: resolved.limits,
@@ -118,11 +142,12 @@ export function createOcrService(config: OcrConfig, deps: OcrDeps = {}): OcrServ
       if (!tempOk) missing.push("tempDir");
       return { ready: missing.length === 0, missing };
     },
+    cleanupFailures: () => cleanupFailures,
     recognize: async (request) => {
       const signal = typeof request === "object" && request !== null ? request.signal : undefined;
       try {
         if (typeof request !== "object" || request === null) throw new OcrError("ocr_invalid_input");
-        return await recognize(resolved, runner, limiter, request);
+        return await recognize(resolved, runner, limiter, request, reportCleanupFailure);
       } catch (err) {
         if (signal?.aborted) throw new OcrError("ocr_aborted");
         if (err instanceof OcrError) throw err;
@@ -134,7 +159,7 @@ export function createOcrService(config: OcrConfig, deps: OcrDeps = {}): OcrServ
 
 type ToolName = "tesseract" | "pdfinfo" | "pdftoppm";
 
-async function recognize(config: ResolvedOcrConfig, runner: OcrRunner, limiter: Limiter, request: OcrRequest): Promise<OcrResult> {
+async function recognize(config: ResolvedOcrConfig, runner: OcrRunner, limiter: Limiter, request: OcrRequest, reportCleanupFailure: () => void): Promise<OcrResult> {
   const { limits } = config;
   const { signal } = request;
   throwIfAborted(signal);
@@ -164,12 +189,18 @@ async function recognize(config: ResolvedOcrConfig, runner: OcrRunner, limiter: 
     const needed: ToolName[] = kind === "pdf" ? ["tesseract", "pdfinfo", "pdftoppm"] : ["tesseract"];
     const tools = await locateTools(config, needed, languages);
     const workDir = await createWorkDir(config.tempDir ?? tmpdir());
+    let outcome: OcrResult;
     try {
       const job = new Job(config, runner, tools, workDir, deadlineAt, signal, languages, textBudget);
-      return kind === "pdf" ? await job.pdf(bytes) : await job.image(bytes, kind);
+      outcome = kind === "pdf" ? await job.pdf(bytes) : await job.image(bytes, kind);
     } finally {
-      await removeDirectory(workDir);
+      if (!(await removeDirectory(workDir))) reportCleanupFailure();
     }
+    // Cancellation and the deadline are honoured up to the moment the result is returned, so also after the
+    // last tool and after the cleanup: a result that arrives late or after an abort is never handed back.
+    throwIfAborted(signal);
+    if (Date.now() > deadlineAt) throw new OcrError("ocr_timeout");
+    return outcome;
   } finally {
     release();
   }
@@ -229,7 +260,7 @@ class Job {
     const info = parsePdfInfo(sizeOutput.toString("utf8"), toRead);
     if (info.pages !== pages) throw new OcrError("ocr_invalid_input");
 
-    const plans = [];
+    const plans: PagePlan[] = [];
     let totalPixels = 0;
     for (const size of info.sizes) {
       const plan = planPage(size, limits); // throws for a page over the per-page limits, before anything is rendered
@@ -243,17 +274,15 @@ class Job {
     let usedBytes = 0;
     let capped = false;
     let processed = 0;
+    let renderedPixels = 0;
     for (const [index, plan] of plans.entries()) {
       if (usedBytes >= this.textBudget) break; // the budget is spent; the remaining pages stay unread
       const target = join(this.workDir, "page");
       const rendered = `${target}.png`;
-      await this.tool(
-        "pdftoppm",
-        ["-png", "-gray", "-singlefile", "-q", "-f", String(index + 1), "-l", String(index + 1), "-scale-to", String(plan.scaleTo), path, target],
-        PDFTOPPM_STDOUT_CAP_BYTES,
-        "ocr_failed",
-      );
-      await this.checkRenderedPage(rendered);
+      await this.tool("pdftoppm", renderArgs(path, target, index + 1, plan.scaleTo), PDFTOPPM_STDOUT_CAP_BYTES, "ocr_failed");
+      // What was really rendered must match the plan and the running total before tesseract sees it.
+      const size = await this.checkRenderedFile(rendered);
+      renderedPixels = checkRenderedPage(size, plan, renderedPixels, limits);
       const page = await this.recognizePage(rendered, this.textBudget - usedBytes);
       await removeFile(rendered);
       processed += 1;
@@ -267,8 +296,8 @@ class Job {
     return this.result("pdf", pages, processed, texts, capped);
   }
 
-  /** The rendered page must be a small regular file whose PNG header stays within the pixel limits. */
-  private async checkRenderedPage(path: string): Promise<void> {
+  /** The rendered page must be a small regular file whose PNG header stays within the limits. Returns the header's size. */
+  private async checkRenderedFile(path: string): Promise<{ width: number; height: number }> {
     const { limits } = this.config;
     let size: number;
     try {
@@ -292,6 +321,7 @@ class Job {
     if (detectOcrKind(header) !== "png") throw new OcrError("ocr_failed");
     const info = readImageInfo(header, "png");
     checkImageSize(info.width, info.height, limits);
+    return { width: info.width, height: info.height };
   }
 
   /** Runs tesseract on one image file. The output is capped, so `capped` means the page had more text than fits. */
@@ -313,7 +343,7 @@ class Job {
     throwIfAborted(this.signal);
     const remaining = this.deadlineAt - Date.now();
     if (remaining <= 0) throw new OcrError("ocr_timeout");
-    return this.runner({
+    const output = await this.runner({
       file: this.tools[name] as string,
       args,
       cwd: this.workDir,
@@ -323,6 +353,10 @@ class Job {
       maxStderrBytes: STDERR_CAP_BYTES,
       ...(this.signal ? { signal: this.signal } : {}),
     });
+    // The response of the last tool counts too: a result that arrives after an abort or past the deadline is dropped.
+    throwIfAborted(this.signal);
+    if (Date.now() > this.deadlineAt) throw new OcrError("ocr_timeout");
+    return output;
   }
 
   private result(format: OcrInputKind, pagesTotal: number, pagesProcessed: number, texts: string[], capped: boolean): OcrResult {
@@ -464,11 +498,13 @@ async function createWorkDir(base: string): Promise<string> {
   }
 }
 
-async function removeDirectory(path: string): Promise<void> {
+/** Removes a directory tree. Returns false when it could not be removed; `sweepStaleOcrDirs` removes what is left. */
+async function removeDirectory(path: string): Promise<boolean> {
   try {
     await rm(path, { recursive: true, force: true, maxRetries: 2 });
+    return true;
   } catch {
-    // Nothing more can be done here. `sweepStaleOcrDirs` removes what a failed cleanup leaves.
+    return false;
   }
 }
 
