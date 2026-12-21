@@ -156,40 +156,59 @@ describe("spawnRunner", () => {
     expect(await waitUntil(() => !alive(pid))).toBe(true);
   });
 
-  /** A leader that starts a same-group helper (which keeps the pipes open), records both pids and exits. */
-  const leaderThatLeavesHelper = (pidFile: string, leaderFile: string): string => `
+  /**
+   * A leader that starts a same-group helper, records both pids and exits after 100 ms. `helperStdio` is what
+   * the helper gets: inherited pipes keep the job's pipes open, ignored stdio does not.
+   */
+  const leaderThatLeavesHelper = (pidFile: string, leaderFile: string, helperStdio = "['ignore', 'inherit', 'inherit']"): string => `
     const { spawn } = require('node:child_process');
-    const helper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] });
+    const helper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ${helperStdio} });
     require('node:fs').writeFileSync(${JSON.stringify(leaderFile)}, String(process.pid));
     require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(helper.pid));
     setTimeout(() => process.exit(0), 100);
   `;
 
-  it("kills the helpers of a leader that has already exited when the caller aborts", async () => {
+  it("kills a same-group helper as soon as the leader exits, before any abort or timeout", async () => {
     const pidFile = join(dir, "helper.pid");
     const leaderFile = join(dir, "leader.pid");
     const controller = new AbortController();
-    const running = spawnRunner(command(leaderThatLeavesHelper(pidFile, leaderFile), { signal: controller.signal }));
-    expect(await waitUntil(() => existsSync(pidFile) && existsSync(leaderFile))).toBe(true);
+    const started = Date.now();
+    const out = await spawnRunner(command(leaderThatLeavesHelper(pidFile, leaderFile), { signal: controller.signal }));
     const helperPid = Number(readFileSync(pidFile, "utf8"));
-    const leaderPid = Number(readFileSync(leaderFile, "utf8"));
-    strayPids.push(helperPid, leaderPid);
-    expect(await waitUntil(() => !alive(leaderPid))).toBe(true); // the leader is gone, the helper is not
-    expect(alive(helperPid)).toBe(true);
-    controller.abort();
-    expect(await codeOf(running)).toBe("ocr_aborted");
-    expect(await waitUntil(() => !alive(helperPid))).toBe(true);
+    strayPids.push(helperPid, Number(readFileSync(leaderFile, "utf8")));
+    expect(out.exitCode).toBe(0);
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(await waitUntil(() => !alive(helperPid), 2000)).toBe(true);
+    controller.abort(); // after the job has settled: harmless
   });
 
-  it("kills the helpers of a leader that has already exited when the time is up", async () => {
-    const pidFile = join(dir, "helper.pid");
-    const leaderFile = join(dir, "leader.pid");
+  it("still reports the time as up when it ran out after the leader exited and a helper in another group held the pipes", async () => {
+    const pidFile = join(dir, "daemon.pid");
+    const script = `
+      const { spawn } = require('node:child_process');
+      const helper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+      helper.unref();
+      require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(helper.pid));
+      setTimeout(() => process.exit(0), 100);
+    `;
     const started = Date.now();
-    // Time is up at 0.35 s, normally after the leader exited (about 0.2 s) and before the pipe grace (0.5 s) ran out.
-    expect(await codeOf(spawnRunner(command(leaderThatLeavesHelper(pidFile, leaderFile), { timeoutMs: 350 })))).toBe("ocr_timeout");
+    // Either the time is up shortly before or shortly after the exit; both end in a timeout without waiting for the helper.
+    expect(await codeOf(spawnRunner(command(script, { timeoutMs: 300 })))).toBe("ocr_timeout");
     expect(Date.now() - started).toBeLessThan(6000);
     strayPids.push(Number(readFileSync(pidFile, "utf8")));
-    expect(await waitUntil(() => !alive(Number(readFileSync(pidFile, "utf8"))))).toBe(true);
+  });
+
+  it("kills a same-group helper with ignored stdio when the tool exits normally, keeping its output", async () => {
+    const pidFile = join(dir, "helper.pid");
+    const leaderFile = join(dir, "leader.pid");
+    // With ignored stdio the helper holds no pipe, so "close" follows the exit at once; the helper must still die.
+    const out = await spawnRunner(command(`${leaderThatLeavesHelper(pidFile, leaderFile, "'ignore'")}\nprocess.stdout.write('done');`));
+    const helperPid = Number(readFileSync(pidFile, "utf8"));
+    strayPids.push(helperPid, Number(readFileSync(leaderFile, "utf8")));
+    expect(out.exitCode).toBe(0);
+    expect(out.stdout.toString()).toBe("done");
+    expect(out.stdoutOverflow).toBe(false);
+    expect(await waitUntil(() => !alive(helperPid), 2000)).toBe(true);
   });
 
   it("kills same-group helpers that keep the pipes open after the tool exited normally", async () => {

@@ -4,9 +4,12 @@
  * `spawnRunner` is the production runner; tests inject their own `OcrRunner`. It starts one tool with an
  * argument array (`shell: false`), an explicit environment, no stdin, its own process group, a timeout and
  * hard caps on captured stdout and stderr. When the time is up, the caller aborts or the stdout cap is
- * exceeded, the whole process group is killed (also when the leader has already exited, so helpers it left
- * behind die too). The result never contains stderr text for the caller to surface, and errors carry only a
- * fixed code.
+ * exceeded while the tool runs, the whole process group is killed. When the leader exits (on its own or after
+ * such a kill), the group is killed once more at once in the exit callback, so same-group helpers it left
+ * behind die at the moment the group id is certainly still its own; the group is never signalled after that
+ * callback. A helper that moved to its own group or session is out of reach of this and only stops holding
+ * the job after a short pipe grace. The result never contains stderr text for the caller to surface, and
+ * errors carry only a fixed code.
  *
  * POSIX only (process groups). Resource limits other than time, output size and the pre-validated page size
  * are not available from Node: run the server in a container or service unit with memory and CPU limits.
@@ -123,23 +126,26 @@ export const spawnRunner: OcrRunner = (command) =>
       });
     };
 
-    /**
-     * Kills the whole process group, also when the leader has already exited: helpers it left behind are
-     * members of the group and can still be running (and holding the pipes). A group id is not reused by the
-     * system while any member lives, and once the group is empty the signal fails with ESRCH, which is
-     * ignored. Only when the group cannot be signalled and the leader is still running is the leader killed
-     * directly.
-     */
-    const killGroup = (): void => {
-      if (child.pid === undefined) return;
-      let signalled = false;
+    /** Sends SIGKILL to the process group of the leader. A group that is already empty (ESRCH) is ignored. */
+    const signalGroup = (): boolean => {
+      if (child.pid === undefined) return false;
       try {
         process.kill(-child.pid, "SIGKILL");
-        signalled = true;
+        return true;
       } catch {
-        // The group is empty or gone.
+        return false; // The group is empty or gone.
       }
-      if (!signalled && !exited) {
+    };
+
+    /**
+     * Kills the whole process group while the leader still runs (timeout, abort, output overflow). Once the
+     * leader has exited this does nothing: its exit callback has already killed the group, and a later signal
+     * to `-pid` could hit an unrelated process group that reused the id. Only when the group cannot be
+     * signalled and the leader is still running is the leader killed directly.
+     */
+    const killGroup = (): void => {
+      if (exited || child.pid === undefined) return;
+      if (!signalGroup()) {
         try {
           child.kill("SIGKILL");
         } catch {
@@ -147,7 +153,7 @@ export const spawnRunner: OcrRunner = (command) =>
         }
       }
       // If the exit is never reported, do not hang: settle with the reason we have.
-      if (!exited && !graceTimer) graceTimer = setTimeout(finish, KILL_GRACE_MS);
+      if (!graceTimer) graceTimer = setTimeout(finish, KILL_GRACE_MS);
     };
 
     function onAbort(): void {
@@ -193,14 +199,14 @@ export const spawnRunner: OcrRunner = (command) =>
     child.on("exit", (code) => {
       exited = true;
       exitCode = code;
-      // Normally "close" follows at once. A helper that kept the pipes open must not hold the job: when the
-      // grace is over, the group (which may still hold such a helper) is killed and the job settles.
-      if (!graceTimer) {
-        graceTimer = setTimeout(() => {
-          killGroup();
-          finish();
-        }, PIPE_GRACE_MS);
-      }
+      // Kill the group once, right now, while its id cannot have been reused: a helper the tool left behind
+      // in the same group (with ignored or inherited stdio) must not outlive the job. Output already
+      // written is kept. This is the last time the group is signalled.
+      signalGroup();
+      // Normally "close" follows at once. A helper in another group that kept the pipes open must not hold
+      // the job: when the grace is over, the job settles with what was captured. A grace timer started by an
+      // earlier kill stays as it is.
+      if (!graceTimer) graceTimer = setTimeout(finish, PIPE_GRACE_MS);
     });
     child.on("close", finish);
   });
