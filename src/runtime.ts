@@ -67,18 +67,21 @@ export function createRuntimeApp({ pool, telegramFetch, googleJwks, ocr, ...rest
   }
   if (!settings || !api) return createMailbridgeApp(deps);
 
-  let sink: ApprovalDecisionSink;
+  let sink: ApprovalDecisionSink | undefined;
+  const readOnly = config.READ_ONLY_MODE === "true";
   const telegram = createTelegramApproval({
     pool,
     transport: botApiTransport(api),
     webhookSecret: settings.webhookSecret,
     botUsername: settings.botUsername,
     log: deps.log,
-    sink: { onDecision: (input) => sink.onDecision(input) },
+    readOnly,
+    sink: { onDecision: async (input) => sink?.onDecision(input) },
   });
   const app = createMailbridgeApp({
     ...deps, store, approvalChannel: telegram.channel, telegramWebhook: telegram.webhook,
   });
+  if (readOnly) return app;
   if (!app.decisionSink) throw new Error("Telegram approval service unavailable");
   sink = app.decisionSink;
   return app;

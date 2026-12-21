@@ -644,3 +644,15 @@ it.each([
   await service(h).credentialsFor("user-1", account({ provider: "m365" }));
   expect(row.granted_capabilities).toEqual(after);
 });
+
+it("never introduces write grants on broad refresh responses or clears still-verified existing grants", async () => {
+  for (const existing of [[], ["draft"]]) {
+    const h = harness({ handler: providerHandler({
+      [MS_TOKEN]: () => jsonResponse({ access_token: "fresh", expires_in: 3600, token_type: "Bearer",
+        scope: "Mail.ReadWrite Mail.Send User.Read" }),
+    }) });
+    seed(h, m365Secret(h), "m365", { granted_capabilities: existing });
+    await service(h).credentialsFor("user-1", account({ provider: "m365" }));
+    expect(h.pg.row(ID)?.granted_capabilities).toEqual(existing);
+  }
+});

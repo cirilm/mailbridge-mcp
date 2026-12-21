@@ -19,6 +19,7 @@ export type { PgPool } from "./pg.js";
 export { botApiTransport, type InlineButton, type TelegramTransport } from "./transport.js";
 
 export interface TelegramApprovalDeps {
+  readOnly?: boolean;
   pool: PgPool;
   transport: TelegramTransport;
   /** Records a verified Approve or Reject. It must recheck owner, chat, sender and message in its transaction. */
@@ -54,6 +55,7 @@ export function createTelegramApproval(deps: TelegramApprovalDeps): TelegramAppr
     pool: deps.pool,
     transport: deps.transport,
     sink: deps.sink,
+    readOnly: deps.readOnly,
     binding,
     ui,
     ...(deps.botUsername === undefined ? {} : { botUsername: deps.botUsername }),

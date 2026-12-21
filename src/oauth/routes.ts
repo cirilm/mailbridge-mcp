@@ -42,6 +42,7 @@ export interface RouterDeps {
 
 const STATUS: Readonly<Record<OAuthFailure, number>> = {
   invalid_request: 400,
+  forbidden: 403,
   unauthorized: 401,
   not_configured: 503,
   state_invalid: 400,
@@ -198,6 +199,7 @@ async function handleStart(deps: RouterDeps, provider: OAuthProvider, req: Incom
     { "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="connect"' });
   const { userId } = grant;
   const body = await startBody(req);
+  if (body.consent && !deps.onboarding.allowsWrites()) throw new OAuthError("forbidden");
   if (body.consent?.access === "organize" && !grant.scopes.includes("organize")) return sendJson(res,403,{error:"insufficient_scope"});
   if (deps.reserveConnect && !await deps.reserveConnect(userId)) return sendJson(res,429,{error:"rate_limited"});
   const launchUrl = await deps.onboarding.start(userId, provider, body.tenant, body.consent);

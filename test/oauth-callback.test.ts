@@ -683,3 +683,62 @@ it("refuses organize without global opt-in or MCP scope", async () => {
   await expect(h.onboarding.start("user-1","gmail",undefined,{accountId:"a",access:"organize"}))
     .rejects.toMatchObject({code:"not_configured"});
 });
+
+it("blocks write starts, previously issued tickets and bound states before exchange", async () => {
+  const { randomValue, sha256Hex } = await import("../src/oauth/sessions.js");
+  const { h, srv } = await setup({ deps: { readOnly: true } });
+  for (const access of ["draft", "send", "organize"] as const) {
+    const start = await srv.call("/oauth/gmail/start", { method: "POST",
+      headers: { authorization: "Bearer bearer-user-1", "content-type": "application/json" },
+      body: JSON.stringify({ account_id: "a", write_access: access }) });
+    expect(start.status).toBe(403);
+    const record = { userId: "user-1", provider: "gmail" as const, consent: { access, accountId: "a" } };
+    const ticket = await h.sessions.createTicket(record);
+    await expect(h.onboarding.launch("gmail", ticket)).rejects.toMatchObject({ code: "forbidden" });
+    const binding = randomValue();
+    const state = await h.sessions.createState({ ...record, bindingHash: sha256Hex(binding), codeVerifier: randomValue() });
+    expect(await h.onboarding.callback("gmail", { state, code: "code", providerError: false }, binding))
+      .toEqual({ ok: false, code: "forbidden", clearBinding: true });
+  }
+  expect(h.net.requests).toEqual([]);
+  expect(h.pg.accounts).toEqual([]);
+});
+
+it("checks mailbox tenants throughout onboarding independently of the bearer identity", async () => {
+  const allowed = new Set([TENANT]);
+  const { h, srv } = await setup({ deps: { mailboxTenants: allowed } });
+  await expect(h.onboarding.start("user-1", "m365", GRAPH_ID)).rejects.toMatchObject({ code: "forbidden" });
+  const ticket = new URL(await h.onboarding.start("user-1", "m365", TENANT)).searchParams.get("ticket")!;
+  const pending = await begin(srv, "m365");
+  allowed.clear();
+  await expect(h.onboarding.launch("m365", ticket)).rejects.toMatchObject({ code: "forbidden" });
+  expect((await callback(srv, "m365", pending)).status).toBe(403);
+  expect(h.net.requests).toEqual([]);
+  allowed.add(TENANT);
+  expect((await callback(srv, "m365", await begin(srv, "m365"))).status).toBe(200);
+  expect((await callback(srv, "gmail", await begin(srv, "gmail"))).status).toBe(200);
+});
+
+it("rechecks the fetched Microsoft identity before saving a connection", async () => {
+  const allowed = new Set([TENANT]);
+  const { h, srv } = await setup({ deps: { mailboxTenants: allowed }, handler: providerHandler({
+    "https://graph.microsoft.com/": () => {
+      allowed.clear();
+      return jsonResponse({ id: GRAPH_ID, mail: "user@example.test" });
+    },
+  }) });
+  expect((await callback(srv, "m365", await begin(srv, "m365"))).status).toBe(403);
+  expect(h.pg.accounts).toEqual([]);
+});
+
+it("clears local write grants on explicit read-only reconnect even for a broad token", async () => {
+  const { h, srv } = await setup({ deps: { readOnly: true }, handler: providerHandler({
+    [MS_TOKEN]: () => jsonResponse({ access_token: "access", refresh_token: "refresh", token_type: "Bearer",
+      expires_in: 3600, scope: "Mail.ReadWrite Mail.Send User.Read" }),
+  }) });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) h.pg.accounts[0]!.granted_capabilities = ["draft","send","organize"];
+    expect((await callback(srv, "m365", await begin(srv, "m365"))).status).toBe(200);
+    expect(h.pg.accounts[0]?.granted_capabilities).toEqual([]);
+  }
+});

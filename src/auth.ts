@@ -12,7 +12,11 @@ export const authFields = {
   CLAIM_PROVIDER: optional, CLAIM_GOOGLE_SUB: optional, CLAIM_MICROSOFT_TID: optional, CLAIM_MICROSOFT_OID: optional,
 };
 const schema = z.object(authFields);
-export type AuthEnv = z.infer<typeof schema> & { PUBLIC_URL: string };
+export type AuthEnv = z.infer<typeof schema> & {
+  PUBLIC_URL: string;
+  READ_ONLY_MODE?: "true" | "false";
+  RESTRICT_M365_MAILBOX_TENANTS?: "true" | "false";
+};
 export const scopes = ["read","draft","send","connect","organize","notify"];
 export type Grant = { userId: string; scopes: string[] };
 export type Authenticate = (token: string) => Promise<Grant | null | "forbidden">;
@@ -34,10 +38,24 @@ export function secure(value: unknown) {
   return new URL(value);
 }
 
+export const readOnlyScopes: readonly string[] = ["read", "connect"];
+
+function organizationTenants(value?: string) {
+  const ids = value?.split(",").map(uuid);
+  check(ids && !ids.includes("9188040d-6c67-4c5b-b112-36a304b66dad"));
+  return new Set(ids);
+}
+
+export function mailboxTenants(env: Pick<AuthEnv, "RESTRICT_M365_MAILBOX_TENANTS" | "MICROSOFT_TENANTS">) {
+  if (env.RESTRICT_M365_MAILBOX_TENANTS !== "true") return undefined;
+  return organizationTenants(env.MICROSOFT_TENANTS);
+}
+
 export function federation(env: AuthEnv) {
+  const restricted = mailboxTenants(env);
   const fields = schema.parse(env);
   if (fields.AUTH_MODE !== "public") {
-    check(Object.entries(fields).every(([k,v]) => !v || ["AUTH_MODE","SQL_BEARER_ENABLED","QUOTA_PER_MINUTE","PREAUTH_PER_MINUTE","SIGNUP_PER_MINUTE"].includes(k) || (k === "SIGNUP_ENABLED" && v === "false")));
+    check(Object.entries(fields).every(([k,v]) => !v || (restricted && k === "MICROSOFT_TENANTS") || ["AUTH_MODE","SQL_BEARER_ENABLED","QUOTA_PER_MINUTE","PREAUTH_PER_MINUTE","SIGNUP_PER_MINUTE"].includes(k) || (k === "SIGNUP_ENABLED" && v === "false")));
     check(fields.SQL_BEARER_ENABLED !== "false");
     return;
   }
@@ -48,10 +66,12 @@ export function federation(env: AuthEnv) {
   const providers = fields.OIDC_PROVIDERS?.split(",");
   check(providers && providers.every(p => p === "google" || p === "microsoft"));
   const domains = fields.GOOGLE_ELIGIBILITY?.toLowerCase().split(",");
-  const tenants = fields.MICROSOFT_TENANTS?.split(",").map(uuid);
+  const tenants = providers.includes("microsoft")
+    ? restricted ?? organizationTenants(fields.MICROSOFT_TENANTS)
+    : undefined;
   check(providers.includes("google") ? domains && (fields.GOOGLE_ELIGIBILITY === "all" ||
     domains.every(d => d.length <= 253 && /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(d))) : !domains);
-  check(providers.includes("microsoft") ? tenants && !tenants.includes("9188040d-6c67-4c5b-b112-36a304b66dad") : !tenants);
+  check(tenants || restricted || fields.MICROSOFT_TENANTS === undefined);
   const defaults = ["mailbridge_provider","google_sub","microsoft_tid","microsoft_oid"];
   const names = [fields.CLAIM_PROVIDER,fields.CLAIM_GOOGLE_SUB,fields.CLAIM_MICROSOFT_TID,fields.CLAIM_MICROSOFT_OID]
     .map((n,i) => n ?? defaults[i]!);
@@ -69,7 +89,7 @@ export function federation(env: AuthEnv) {
       return { issuer: issuer!, subject, provider, googleSub: identifier(g) };
     }
     const tenantId = uuid(t);
-    check(g === undefined && tenants!.includes(tenantId));
+    check(g === undefined && tenants?.has(tenantId));
     return { issuer: issuer!, subject, provider: "microsoft", tenantId, objectId: uuid(o) };
   }
   return { issuer, origin, resource: origin + "/mcp", identity };
@@ -96,7 +116,7 @@ export function authentication(env: AuthEnv, store: Pick<Store,"grantForToken"|"
       }, cooldownDuration: 30_000, cacheMaxAge: 600_000, timeoutDuration: 5000,
     });
   }
-  const authenticate: Authenticate = async token => {
+  const verify: Authenticate = async token => {
     if (!token.includes(".")) return !policy || env.SQL_BEARER_ENABLED === "true" ? store.grantForToken(token) : null;
     if (!policy) return null;
     let id, grants;
@@ -113,6 +133,11 @@ export function authentication(env: AuthEnv, store: Pick<Store,"grantForToken"|"
     } catch { return null; }
     const userId = await store.identities.resolve(id);
     return userId ? { userId, scopes: grants } : "forbidden";
+  };
+  const authenticate: Authenticate = async token => {
+    const grant = await verify(token);
+    if (!grant || grant === "forbidden" || env.READ_ONLY_MODE !== "true") return grant;
+    return { userId: grant.userId, scopes: grant.scopes.filter(s => readOnlyScopes.includes(s)) };
   };
   return { policy, authenticate, challenge: policy ?
     'Bearer resource_metadata="' + policy.origin + '/.well-known/oauth-protected-resource/mcp"' : "Bearer" };

@@ -1,5 +1,6 @@
 /** Wires onboarding, refresh and routes from configuration. `index.ts` calls this once. */
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { mailboxTenants } from "../auth.js";
 import type { Config } from "../config.js";
 import type { Store } from "../db/store.js";
 import type { FetchFn } from "./http.js";
@@ -13,7 +14,7 @@ export interface OAuthServiceDeps {
   config: Pick<
     Config,
     "PUBLIC_URL" | "M365_CLIENT_ID" | "M365_CLIENT_SECRET" | "GOOGLE_CLIENT_ID" | "GOOGLE_CLIENT_SECRET"
-  > & Partial<Pick<Config, "ORGANIZE_ENABLED">>;
+  > & Partial<Pick<Config, "ORGANIZE_ENABLED" | "READ_ONLY_MODE" | "RESTRICT_M365_MAILBOX_TENANTS" | "MICROSOFT_TENANTS">>;
   store: Pick<
     Store,
     | "grantForToken" | "identities"
@@ -50,6 +51,7 @@ export interface OAuthService {
 
 export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   const clients = oauthClients(deps.config);
+  const tenants = mailboxTenants(deps.config);
   const fetchOpt = deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl };
   const credentials = new CredentialService({
     store: deps.store,
@@ -62,6 +64,8 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   let onboarding: OAuthOnboarding | undefined;
   try {
     onboarding = new OAuthOnboarding({
+      mailboxTenants: tenants,
+      readOnly: deps.config.READ_ONLY_MODE === "true",
       organizeEnabled: deps.config.ORGANIZE_ENABLED === "true",
       origin: publicOrigin(deps.config.PUBLIC_URL),
       clients,

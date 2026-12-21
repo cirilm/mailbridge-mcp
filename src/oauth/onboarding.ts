@@ -29,6 +29,8 @@ import { OAuthError, parseOAuthSecret, type OAuthClient, type OAuthFailure, type
 export const CALLBACK_DEADLINE_MS = 30_000;
 
 export interface OnboardingDeps {
+  readOnly?: boolean;
+  mailboxTenants?: ReadonlySet<string>;
   organizeEnabled?: boolean;
   /** Validated public origin, e.g. `https://mail.example.com` (see `publicOrigin`). */
   origin: string;
@@ -97,6 +99,15 @@ export class OAuthOnboarding {
     this.now = deps.now ?? Date.now;
   }
 
+  allowsWrites(): boolean {
+    return !this.deps.readOnly;
+  }
+
+  private allowed(provider: OAuthProvider, tenant?: string, consent?: WriteConsent): boolean {
+    if (consent && !this.allowsWrites()) return false;
+    return provider !== "m365" || !this.deps.mailboxTenants || (!!tenant && this.deps.mailboxTenants.has(tenant));
+  }
+
   isConfigured(provider: OAuthProvider): boolean {
     return this.deps.clients[provider] !== undefined;
   }
@@ -110,6 +121,7 @@ export class OAuthOnboarding {
     let tenantId: string | undefined;
     if (provider === "m365") tenantId = validateTenant(tenant);
     else if (tenant !== undefined) throw new OAuthError("invalid_request");
+    if (!this.allowed(provider, tenantId, consent)) throw new OAuthError("forbidden");
     const record = tenantId === undefined ? { userId, provider } : { userId, provider, tenant: tenantId };
     if (consent) {
       if (consent.access === "organize" && !this.deps.organizeEnabled) throw new OAuthError("not_configured");
@@ -132,6 +144,7 @@ export class OAuthOnboarding {
     if (record === null || record.provider !== provider) throw new OAuthError("state_invalid");
     if (client === undefined) throw new OAuthError("not_configured");
 
+    if (!this.allowed(provider, record.tenant, record.consent)) throw new OAuthError("forbidden");
     const consent = record.consent;
     const row = consent && await this.deps.store.getAccount(record.userId, consent.accountId);
     if (consent && (!row || row.userId !== record.userId || row.provider !== provider || row.mailboxType !== "own" ||
@@ -173,6 +186,7 @@ export class OAuthOnboarding {
     }
     const fail = (code: OAuthFailure): CallbackResult => ({ ok: false, code, clearBinding: true });
 
+    if (!this.allowed(provider, record.tenant, record.consent)) return fail("forbidden");
     if (params.issuer !== undefined && params.issuer !== expectedIssuer(provider, record.tenant)) return fail("state_invalid");
     if (params.providerError) return fail("denied");
     if (params.code === undefined) return fail("invalid_request");
@@ -203,6 +217,12 @@ export class OAuthOnboarding {
       const consent = record.consent;
       if (consent && !grants.includes(consent.access)) return fail("denied");
       const identity = await fetchIdentity(provider, tokens.accessToken, record.tenant, http);
+      if (provider === "m365" && this.deps.mailboxTenants) {
+        // Graph /me supplies the object ID. The tenant in the immutable subject comes
+        // from the tenant-specific token endpoint, never an unverified token claim.
+        const [tenant] = identity.subject.split(":");
+        if (tenant !== record.tenant || !this.allowed(provider, tenant)) return fail("forbidden");
+      }
       const base = {
         kind: "oauth2" as const,
         subject: identity.subject,

@@ -794,3 +794,46 @@ it("enforces public metadata, scope boundaries and socket limits before dispatch
     expect(JSON.stringify([log.warn.mock.calls,log.error.mock.calls])).not.toContain(BEARER);
   } finally { app.server.close(); }
 });
+
+it("limits discovery and calls even with a broad SQL token, and uses the trusted ingress for quotas", async () => {
+  const store = new (await import("../src/db/store.js")).Store(new FakePg().pool(), false, 5);
+  vi.spyOn(store, "pruneQuotas").mockResolvedValue();
+  vi.spyOn(store, "grantForToken").mockResolvedValue({ userId: "u", scopes: ["read","draft","send","connect","organize","notify"] });
+  const incrementWindow = vi.fn(async (_key: string) => 1);
+  const app = createMailbridgeApp({ store, redis: Object.assign(new FakeRedis(), { incrementWindow }),
+    log: { warn: vi.fn(), error: vi.fn() }, masterKey: MASTER_KEY,
+    config: { PUBLIC_URL: ORIGIN, AUTH_MODE: "public", OIDC_ISSUER: "https://issuer.example.test",
+      OIDC_PROVIDERS: "google", GOOGLE_ELIGIBILITY: "all", SQL_BEARER_ENABLED: "true", PREAUTH_PER_MINUTE: "50",
+      QUOTA_PER_MINUTE: "5", ATTACHMENT_LINKS_ENABLED: "false", READ_ONLY_MODE: "true", TRUSTED_PROXY_HOPS: "1" } });
+  await new Promise<void>(resolve => app.server.listen(0, "127.0.0.1", resolve));
+  const base = "http://127.0.0.1:" + (app.server.address() as AddressInfo).port;
+  const client = new Client({ name: "test", version: "1" });
+  try {
+    expect(await (await fetch(base + "/.well-known/oauth-protected-resource")).json())
+      .toMatchObject({ scopes_supported: ["read","connect"] });
+    const headers = { authorization: "Bearer " + BEARER, "x-forwarded-for": "192.0.2.1, ::ffff:192.0.2.2" };
+    await client.connect(new StreamableHTTPClientTransport(new URL(base + "/mcp"), { requestInit: { headers } }));
+    expect((await client.listTools()).tools.map(t => t.name).sort())
+      .toEqual(["get_attachment", "get_message", "list_accounts", "search_messages"]);
+    for (const name of ["create_draft","send_draft","move_message","archive_message","modify_labels",
+      "enable_notifications","disable_notifications","list_notifications"]) {
+      const response = await fetch(base + "/mcp", { method:"POST", headers,
+        body: JSON.stringify({ method:"tools/call", params:{ name } }) });
+      expect(response.status).toBe(403);
+    }
+    expect(incrementWindow).toHaveBeenCalledWith("preauth:192.0.2.2", 60_000);
+  } finally { await client.close(); app.server.close(); }
+});
+
+it("wires mailbox restrictions independently from sign-in, while preserving read onboarding", async () => {
+  const run = await start({ env: { READ_ONLY_MODE: "true", RESTRICT_M365_MAILBOX_TENANTS: "true",
+    MICROSOFT_TENANTS: TENANT } });
+  const startMicrosoft = (data: Json) => run.browser.call("/oauth/m365/start", { method: "POST",
+    headers: { authorization: "Bearer " + BEARER, "content-type": "application/json" }, body: JSON.stringify(data) });
+  expect((await startMicrosoft({ tenant: GRAPH_ID })).status).toBe(403);
+  expect((await startMicrosoft({ tenant: TENANT, account_id: "a", write_access: "send" })).status).toBe(403);
+  expect((await run.connectMailbox("m365")).res.status).toBe(200);
+  expect((await run.connectMailbox("gmail")).res.status).toBe(200);
+  const { call } = await run.mcp();
+  expect((await call("list_accounts")).data).toHaveLength(2);
+});

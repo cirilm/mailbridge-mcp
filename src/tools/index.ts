@@ -19,6 +19,7 @@ export interface ToolContext {
 
 /** Injectable collaborators. Production uses the defaults; tests pass mocked adapters. */
 export interface ToolDeps {
+  readOnly?: boolean;
   writes?: Writes;
   approvalChannel?: ApprovalChannel;
   adapterFor(provider: Provider): MailAdapter;
@@ -62,5 +63,5 @@ export function registerTools(server: McpServer, ctx: ToolContext, deps: ToolDep
 
   registerAttachmentTools(server, ctx, deps);
 
-  registerWriteTools(server, ctx, deps);
+  if (!deps.readOnly) registerWriteTools(server, ctx, deps);
 }

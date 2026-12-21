@@ -192,3 +192,16 @@ describe("Telegram approvals", () => {
     expect(message({ TELEGRAM_WEBHOOK_SECRET: secret })).toContain("TELEGRAM_BOT_TOKEN");
   });
 });
+
+it("defaults to unrestricted features and direct connections, and rejects unsafe combinations", () => {
+  expect(loadConfig(BASE)).toMatchObject({
+    READ_ONLY_MODE: "false", RESTRICT_M365_MAILBOX_TENANTS: "false", TRUSTED_PROXY_HOPS: "0",
+  });
+  for (const flag of ["ORGANIZE_ENABLED", "NOTIFICATIONS_ENABLED", "GOOGLE_PUBSUB_ENABLED", "MICROSOFT_WEBHOOK_ENABLED"])
+    expect(message({ READ_ONLY_MODE: "true", [flag]: "true" })).toContain("READ_ONLY_MODE");
+  for (const value of ["", "2", "01", "-1", "true", " 1"])
+    expect(message({ TRUSTED_PROXY_HOPS: value })).toContain("TRUSTED_PROXY_HOPS");
+  for (const value of [undefined, "", "common", "00000000-0000-0000-0000-000000000000",
+    "9188040d-6c67-4c5b-b112-36a304b66dad", "11111111-2222-3333-4444-555555555555,"])
+    expect(message({ RESTRICT_M365_MAILBOX_TENANTS: "true", MICROSOFT_TENANTS: value })).toContain("federation");
+});

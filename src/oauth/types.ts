@@ -25,6 +25,7 @@ export interface RedisLike {
 /** Failure classes of the browser-facing flow. Each has one fixed message; nothing else is ever shown or logged. */
 export type OAuthFailure =
   | "invalid_request"
+  | "forbidden"
   | "unauthorized"
   | "not_configured"
   | "state_invalid"
@@ -35,6 +36,7 @@ export type OAuthFailure =
 
 const MESSAGES: Readonly<Record<OAuthFailure, string>> = {
   invalid_request: "The request is not valid.",
+  forbidden: "This connection is not allowed.",
   unauthorized: "Authentication is required.",
   not_configured: "Mailbox connection is not available for this provider.",
   state_invalid: "The connection attempt is invalid or has expired. Start again.",

@@ -26,6 +26,7 @@ const TEXT = {
 } as const;
 
 export interface UpdateHandlerDeps {
+  readOnly?: boolean;
   pool: PgPool;
   transport: TelegramTransport;
   sink: ApprovalDecisionSink;
@@ -194,6 +195,7 @@ export function createUpdateHandler(deps: UpdateHandlerDeps): (update: unknown) 
       }
     };
 
+    if (deps.readOnly) return answer(TEXT.invalid);
     const body = async (): Promise<void> => {
       const who = sender(query.from, query.message);
       const data = typeof query.data === "string" ? CALLBACK_DATA.exec(query.data) : null;

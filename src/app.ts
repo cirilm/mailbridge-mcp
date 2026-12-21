@@ -18,7 +18,8 @@ import { createNotificationService, type ServiceOptions } from "./notifications/
 import { routeHint } from "./notifications/routes.js";
 import { quotaSettings } from "./db/quotas.js";
 import { signupHandler } from "./signup.js";
-import { authentication, requiredScopes, scopes, type AuthEnv } from "./auth.js";
+import { clientIp } from "./client-ip.js";
+import { readOnlyScopes, authentication, requiredScopes, scopes, type AuthEnv } from "./auth.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { adapterFor as defaultAdapterFor } from "./adapters/index.js";
@@ -31,7 +32,7 @@ import type { FetchFn } from "./adapters/read.js";
 import type { MailAdapter, Provider } from "./adapters/types.js";
 import { createS3AttachmentStorage } from "./attachments/s3.js";
 import { resolveLinkConfig, type AttachmentLinkConfig, type AttachmentStorage } from "./attachments/storage.js";
-import { attachmentLinkSettings, type Config, type S3LinkSettings } from "./config.js";
+import { checkReadOnly, attachmentLinkSettings, type Config, type S3LinkSettings } from "./config.js";
 import type { ApprovalChannel, ApprovalDecisionSink, TelegramApproval } from "./telegram/index.js";
 import { ApprovalService } from "./tools/write.js";
 import type { Store } from "./db/store.js";
@@ -75,7 +76,7 @@ export type AppConfig = Pick<
   | "S3_ACCESS_KEY"
   | "S3_SECRET_KEY"
   | "S3_FORCE_PATH_STYLE"
-> & AuthEnv & Partial<Pick<Config, "IMAP_ENABLED" | "ORGANIZE_ENABLED" | "NOTIFICATIONS_ENABLED" | "GOOGLE_PUBSUB_ENABLED" | "MICROSOFT_WEBHOOK_ENABLED">>;
+> & AuthEnv & Partial<Pick<Config, "TRUSTED_PROXY_HOPS" | "IMAP_ENABLED" | "ORGANIZE_ENABLED" | "NOTIFICATIONS_ENABLED" | "GOOGLE_PUBSUB_ENABLED" | "MICROSOFT_WEBHOOK_ENABLED">>;
 
 export interface AppDeps {
   organization?: { store: OrganizationStore; adapter: typeof organizationAdapterFor };
@@ -94,7 +95,7 @@ export interface AppDeps {
   imapTransport?: Omit<ImapOptions, "provision">;
   adapterFor?: ToolDeps["adapterFor"];
   /** Tool settings other than the link storage, which only the configuration can enable. */
-  tools?: Omit<ToolDeps, "adapterFor" | "attachments" | "writes" | "approvalChannel"> & { attachments?: Omit<AttachmentToolOptions, "link"> };
+  tools?: Omit<ToolDeps, "readOnly" | "adapterFor" | "attachments" | "writes" | "approvalChannel"> & { attachments?: Omit<AttachmentToolOptions, "link"> };
   /** Builds the link storage from validated, explicit settings. Default: the S3 storage factory. Tests inject a fake transport. */
   createStorage?: (settings: S3LinkSettings) => AttachmentStorage;
 }
@@ -158,10 +159,13 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
 
 /** Wires everything and returns an HTTP server that is not yet listening. Throws a sanitized error for invalid settings. */
 export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
+  checkReadOnly(deps.config);
+  const readOnly = deps.config.READ_ONLY_MODE === "true";
   const link = linkConfigFor(deps);
   const adapterFor = deps.adapterFor ?? adaptersOver(deps.fetchImpl, deps.config.IMAP_ENABLED === "true", deps.imapTransport);
   const toolDeps: ToolDeps = {
     ...deps.tools,
+    readOnly,
     writes: deps.store.writes,
     approvalChannel: deps.approvalChannel,
     adapterFor,
@@ -246,7 +250,7 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     dispatch(req,res).catch(() => { if (!res.headersSent) res.writeHead(503).end(); });
   });
   async function dispatch(req:IncomingMessage,res:ServerResponse) {
-    if (notifications && routeHint(req, res, notifications, deps.redis, caps?.ip ?? 120)) return;
+    if (notifications && routeHint(req, res, notifications, deps.redis, caps?.ip ?? 120, deps.config.TRUSTED_PROXY_HOPS)) return;
     let url: URL;
     try {
       url = new URL(req.url ?? "/", deps.config.PUBLIC_URL);
@@ -262,7 +266,7 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
       return;
     }
     if (caps && (url.pathname === "/mcp" || url.pathname.startsWith("/oauth/") || url.pathname.startsWith("/signup/"))) {
-      const ip = req.socket.remoteAddress;
+      const ip = clientIp(req, deps.config.TRUSTED_PROXY_HOPS);
       if (!ip) return void res.writeHead(503).end();
       const count = await deps.redis.incrementWindow!("preauth:"+ip,60_000);
       if (!Number.isSafeInteger(count) || count < 1) return void res.writeHead(503).end();
@@ -274,7 +278,7 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     }
     if (auth.policy && ["/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"].includes(url.pathname)) {
       res.writeHead(200, {"content-type":"application/json"}).end(JSON.stringify({
-        resource: auth.policy.resource, authorization_servers:[auth.policy.issuer], scopes_supported:scopes.filter(s =>
+        resource: auth.policy.resource, authorization_servers:[auth.policy.issuer], scopes_supported: readOnly ? readOnlyScopes : scopes.filter(s =>
           (s !== "organize" || deps.config.ORGANIZE_ENABLED === "true") &&
           (s !== "notify" || deps.config.NOTIFICATIONS_ENABLED === "true")),
         bearer_methods_supported:["header"],
@@ -318,7 +322,7 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     const timer = setInterval(prune,3600_000).unref();
     server.once("close", () => clearInterval(timer));
   });
-  if (!deps.approvalChannel) return { server, stopNotifications, attachmentLinks: link !== undefined };
+  if (readOnly || !deps.approvalChannel) return { server, stopNotifications, attachmentLinks: link !== undefined };
   const decisionSink = new ApprovalService(deps.store.writes, deps.approvalChannel, adapterFor, contextFor);
   let busy = false;
   const recover = async () => {

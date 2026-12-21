@@ -28,6 +28,11 @@ it("binds grants to issuer, immutable upstream identity, resource, signature and
     expect(await auth.authenticate(token)).toBeNull();
   expect(await auth.authenticate(await sign({google_sub:"456"}))).toBe("forbidden");
   expect(network).toHaveBeenCalledTimes(2);
+  const restricted = authentication({...env, READ_ONLY_MODE:"true", RESTRICT_M365_MAILBOX_TENANTS:"true",
+    MICROSOFT_TENANTS:"11111111-2222-3333-4444-555555555555"}, store, network);
+  expect(await restricted.authenticate(await sign({scope:"read send organize connect notify draft"})))
+    .toEqual({userId:"owner",scopes:["read","connect"]});
+  expect(await restricted.authenticate(await sign({scope:"send"}))).toEqual({userId:"owner",scopes:[]});
   await authentication(env,store).authenticate("opaque");
   expect(grantForToken).not.toHaveBeenCalled();
   await auth.authenticate("opaque");

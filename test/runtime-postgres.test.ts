@@ -77,7 +77,7 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
     const mail = { raw: "", reads: 0, submissions: [] as unknown[], unknown: false };
     const bot = {
       messages: [] as { text: string; chat_id: string; reply_markup?: { inline_keyboard: { callback_data: string }[][] } }[],
-      edits: [] as unknown[], failEdit: false, calls: [] as string[],
+      answers: [] as string[], edits: [] as unknown[], failEdit: false, calls: [] as string[],
     };
     const app = createRuntimeApp({
       pool, imapTransport, redis: Object.assign(new FakeRedis(), { incrementWindow }),
@@ -123,6 +123,7 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
         const method = new URL(String(url)).pathname.split("/").pop()!;
         bot.calls.push(method);
         const body = JSON.parse(String(init?.body));
+        if (method === "answerCallbackQuery") bot.answers.push(body.text);
         if (method === "sendMessage") {
           bot.messages.push(body);
           return botResult({ ok: true, result: { chat, message_id: 98 + bot.messages.length } });
@@ -273,7 +274,7 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
     const serviceAccount = "push@test.gserviceaccount.com";
     const subscription = "projects/test/subscriptions/inbox";
     const { base, app, keys, incrementWindow, log } = await runtime(false, undefined, {
-      ...features, MICROSOFT_WEBHOOK_ENABLED: "true", M365_CLIENT_ID: "test", M365_CLIENT_SECRET: "test",
+      ...features, TRUSTED_PROXY_HOPS: "1", MICROSOFT_WEBHOOK_ENABLED: "true", M365_CLIENT_ID: "test", M365_CLIENT_SECRET: "test",
       GOOGLE_PUBSUB_ENABLED: "true", GOOGLE_CLIENT_ID: "test", GOOGLE_CLIENT_SECRET: "test",
       GOOGLE_PUBSUB_TOPIC: "projects/test/topics/mail", GOOGLE_PUBSUB_AUDIENCE: audience,
       GOOGLE_PUBSUB_SUBSCRIPTION: subscription, GOOGLE_PUBSUB_SERVICE_ACCOUNT: serviceAccount,
@@ -282,7 +283,8 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
     const nonce = randomBytes(32).toString("hex");
     const graph = base + "/webhooks/microsoft/" + nonce + "?validationToken=check%2Bme";
     const post = { method: "POST" };
-    expect((await fetch(graph, post)).status).toBe(404);
+    expect((await fetch(graph, { ...post, headers: { "x-forwarded-for": "192.0.2.1, ::ffff:192.0.2.2" } })).status).toBe(404);
+    expect(incrementWindow).toHaveBeenCalledWith("mail-hook:ip:192.0.2.2", 60_000);
     await database().query(`UPDATE accounts SET provider='m365';
       INSERT INTO notification_jobs(user_id,account_id) VALUES('u','a');
       INSERT INTO notification_push(user_id,account_id,provider,address_hash,tenant,resource,state_hash,validation_hash,expires_at)
@@ -450,6 +452,26 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
     return (await database().query(`SELECT approval_id,status,outcome,attempts,finalized_at
       FROM send_intents JOIN telegram_deliveries USING (user_id,approval_id)`)).rows[0];
   }
+
+  it("leaves pending approvals untouched across a read-only restart and still accepts private bindings", async () => {
+    const { id } = await pending();
+    await stop();
+    const before = await state();
+    const h = await runtime(true, undefined, { READ_ONLY_MODE: "true" });
+    expect(h.app.decisionSink).toBeUndefined();
+    for (const data of ["a:" + id, "r:" + id, "a:unknown"]) {
+      expect(await h.webhook(callbackUpdate({ data }), "wrong")).toBe(401);
+      expect(await h.webhook(callbackUpdate({ data }))).toBe(200);
+    }
+    expect(h.bot.answers).toEqual(Array(3).fill("This request is not valid."));
+    expect(h.bot.edits).toEqual([]);
+    expect(h.mail.submissions).toEqual([]);
+    expect(await state()).toEqual(before);
+    await database().query("INSERT INTO users(user_id,email) VALUES('fresh','fresh@example.test')");
+    const { code } = await createBindingService(database()).issueCode("fresh");
+    expect(await h.webhook(startUpdate("/start " + code))).toBe(200);
+    expect((await database().query("SELECT telegram_chat FROM users WHERE user_id='fresh'")).rows[0].telegram_chat).toBe("3003");
+  });
 
   it("keeps the route absent and sending blocked when disabled", async () => {
     const h = await runtime(false);

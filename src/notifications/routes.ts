@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { clientIp } from "../client-ip.js";
 import type { RedisLike } from "../oauth/types.js";
 import { NONCE } from "./graph-hook.js";
 import { GOOGLE_PUSH_PATH, GRAPH_WEBHOOK_PATH, MAX_HOOK_BODY_BYTES, type createNotificationService } from "./index.js";
@@ -6,7 +7,7 @@ import { GOOGLE_PUSH_PATH, GRAPH_WEBHOOK_PATH, MAX_HOOK_BODY_BYTES, type createN
 type Hooks = ReturnType<typeof createNotificationService>;
 
 // Match the raw target, never a URL normalized through dot segments or escapes.
-export function routeHint(req: IncomingMessage, res: ServerResponse, hooks: Hooks, redis: RedisLike, ipLimit: number) {
+export function routeHint(req: IncomingMessage, res: ServerResponse, hooks: Hooks, redis: RedisLike, ipLimit: number, hops?: "0" | "1") {
   const raw = req.url ?? "";
   const google = hooks.google && raw === GOOGLE_PUSH_PATH;
   const graph = hooks.graph && raw.startsWith(GRAPH_WEBHOOK_PATH + "/");
@@ -17,7 +18,7 @@ export function routeHint(req: IncomingMessage, res: ServerResponse, hooks: Hook
   const timer = setTimeout(() => fail(408), 9000).unref();
   const closed = () => res.headersSent || res.destroyed;
   async function handle() {
-    const ip = req.socket.remoteAddress;
+    const ip = clientIp(req, hops);
     if (!ip || !redis.incrementWindow) return fail(503);
     for (const [key, limit] of [["ip:" + ip, ipLimit], [google ? "google" : "graph", 600]] as const) {
       const n = await redis.incrementWindow("mail-hook:" + key, 60_000);

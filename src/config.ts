@@ -19,6 +19,9 @@ import { signupSettings } from "./signup.js";
 import { authFields, federation } from "./auth.js";
 const Env = z.object({
   ...authFields,
+  READ_ONLY_MODE: z.enum(["true", "false"]).default("false"),
+  RESTRICT_M365_MAILBOX_TENANTS: z.enum(["true", "false"]).default("false"),
+  TRUSTED_PROXY_HOPS: z.enum(["0", "1"]).default("0"),
   ORGANIZE_ENABLED: z.enum(["true","false"]).default("false"),
   NOTIFICATIONS_ENABLED: z.enum(["true","false"]).default("false"),
   NOTIFICATION_POLL_SECONDS: z.coerce.number().int().min(30).max(86400).default(300),
@@ -169,6 +172,13 @@ export function telegramSettings(env: Config) {
   return { token, webhookSecret, botUsername };
 }
 
+export function checkReadOnly(c: Partial<Config>) {
+  if (c.READ_ONLY_MODE === "true" && [c.ORGANIZE_ENABLED, c.NOTIFICATIONS_ENABLED,
+    c.GOOGLE_PUBSUB_ENABLED, c.MICROSOFT_WEBHOOK_ENABLED].includes("true")) {
+    throw new ConfigError("READ_ONLY_MODE is incompatible with organization, notifications and push");
+  }
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const parsed = Env.safeParse(env);
   if (!parsed.success) {
@@ -176,6 +186,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new ConfigError(`Invalid configuration:\n${issues}`);
   }
   const c = parsed.data;
+  checkReadOnly(c);
   const google = c.GOOGLE_PUBSUB_ENABLED === "true";
   const graph = c.MICROSOFT_WEBHOOK_ENABLED === "true";
   if (google || graph) {
