@@ -2,7 +2,7 @@
 
 This renders a namespaced Kubernetes List for `outlog`. The only public application route is
 `https://mailbridge.outlog.eu/telegram/webhook`. MCP, health, signup and OAuth callbacks
-are inaccessible publicly. Browser OAuth onboarding will not work through this ingress.
+are inaccessible publicly. Mailbox onboarding is unavailable until a separate access path is approved.
 Private mode retains SQL bearer authentication. No other client is granted ingress.
 One replica and Recreate mean downtime during upgrades. Valkey is ephemeral.
 
@@ -12,7 +12,7 @@ Use Node 22+ (install locked dev dependencies for tests) and a JSON object outsi
 
 | JSON field | Required value |
 | --- | --- |
-| `app`, `postgres`, `valkey` | Each a `sha256:` digest with 64 lowercase hex characters for ghcr.io/cirilm/mailbridge-mcp, docker.io/library/postgres (17 Bookworm), docker.io/valkey/valkey (Debian), respectively |
+| `app`, `postgres`, `valkey` | Each a `sha256:` digest with 64 lowercase hex characters for ghcr.io/cirilm/mailbridge-mcp, docker.io/library/postgres (17 Bookworm), docker.io/valkey/valkey (8 Debian), respectively |
 | `dataClass`, `backupClass` | Verified encrypted RWO storage class names supporting fsGroup and independent volumes |
 | `dataSize`, `backupSize` | Positive whole Gi quantities such as `20Gi`. Allow for growth and at least 15 full archives |
 | `entrypoint` | Verified Traefik HTTPS entrypoint name |
@@ -40,8 +40,11 @@ Never pass credentials through argv, shell history, manifests, traces, tickets o
   user at `mailbridge-mcp-valkey` port 6379. Percent-encode credentials.
 - `mailbridge-mcp-valkey` holds a random `VALKEYCLI_AUTH` matching that cache password
   and `users.acl` with exactly one default user, enabled, reset first, password set by
-  SHA-256 hash prefixed with #, all keys and required commands allowed. Deny administrative
-  and dangerous commands. Verify the client can initialize, ping and execute its operations.
+  SHA-256 hash prefixed with #, access to this dedicated cache's keys and a command
+  allowlist. Include `SET`, `GETDEL`, `EVAL` and the commands called inside both scripts
+  (`INCR`, `PEXPIRE`, `GET`, `DEL`). Permit `PING` for probes and only the client initialization
+  commands needed by the pinned client, including `INFO` for readiness and `CLIENT SETINFO`
+  for identification. Avoid broad administrative grants.
 - `mailbridge-mcp-master` holds `MASTER_KEY`, 32 random bytes encoded as base64.
   Escrow the matching key version separately from dumps and the cluster. Losing it
   makes encrypted records unusable. Never regenerate it during restore.
@@ -54,7 +57,10 @@ Never pass credentials through argv, shell history, manifests, traces, tickets o
 ## Release gates and order
 
 1. Release owner verifies approval, target, resource names, label ownership, capacity,
-   storage recovery guarantees, DNS, issuer, class and TLS entrypoint. Check for conflicting
+   storage recovery guarantees, DNS, fixed ClusterIssuer `letsencrypt-prod`, IngressClass
+   `traefik` and TLS entrypoint. Compare the 64Mi memory requests against measured startup
+   and steady-state usage, including concurrent backups. Stop for sizing review if
+   requests understate demand or limits leave insufficient headroom. Check for conflicting
    routes, injected sidecars, additive network policies and other pods matching selectors.
    Confirm CNI enforcement including Service translation, DNS, probes and source labels.
    HTTPS egress allows public IPv4 TCP 443 beyond Telegram. Verify excluded ranges
@@ -65,21 +71,30 @@ Never pass credentials through argv, shell history, manifests, traces, tickets o
    or external delivery, restricted admission and the rendered security settings.
    Confirm UID/GID 999 for PostgreSQL and Valkey, 1000 for Node, writable mounts,
    clean PG initialization and restart preserving data. Verify anonymous cache PING
-   fails and authenticated PING succeeds. Check compiled SQL assets, run migration
+   fails and authenticated PING succeeds. With the intended ACL and actual client, check
+   initialization, SET with PX/NX and single-use GETDEL. Exercise both scripts in
+   `src/oauth/redis.ts`. Verify incrementWindow counts up and resets after expiry and
+   delIfEquals preserves a mismatched value and deletes a matching one. Keep administrative
+   permissions disabled. Check compiled SQL assets, run migration
    twice and verify schema_migrations against the bundled files. Start Node and check
    /healthz, webhook rejection, dump and restore. Remove disposable resources afterward.
-3. Before any authorized release, use namespaced server dry-run and inspect the resulting
-   changes privately. Apply only reviewed objects in stages, without pruning. Start with
-   policies, claims, bootstrap ConfigMap, internal Services and dependency Deployments.
-   Verify readiness, authentication and isolation from unrelated pods. For upgrades
-   quiesce the app first, take and verify a fresh backup before migration and keep the
-   previous render. Apply the backup schedule and app, check init exit status, rollout,
-   database and cache operations. /healthz alone reports HTTP availability.
-4. Apply ingress last. Verify a trusted certificate, HTTP cannot reach the backend,
+3. The planned restricted wrapper supports initial creation only. Before each stage,
+   run a namespaced server dry-run, inspect results privately and obtain one-time admin
+   approval for that exact stage. The wrapper cannot apply or update resources. If creation
+   partially succeeds, stop without automatic retries. Inventory existing objects read-only
+   and get an approved recovery plan before continuing.
+4. Create policies, claims, bootstrap ConfigMap, internal Services and dependency Deployments
+   first. Verify readiness, authentication and isolation from unrelated pods. Next create
+   the backup schedule and app. Check init exit status, rollout, database and cache operations.
+   Migration output is deliberately suppressed to protect credentials. On failure check
+   connectivity, Secret references and migration state privately. /healthz only checks HTTP.
+5. Create ingress last. Verify a trusted certificate, HTTP cannot reach the backend,
    unauthenticated JSON POST returns 401, and suffixes, /healthz, /mcp and OAuth
    paths cannot reach the application. Register setWebhook via a trusted client that
    suppresses URL, headers, body and errors from logs. Supply the exact HTTPS URL and
    matching secret_token. Verify delivery privately and check neighboring service health.
+   Upgrades and rollback require separate authorization and tooling. Before upgrading,
+   quiesce the app, verify a fresh backup before migration and keep the previous render.
    On failure halt delivery, isolate the app and revert only compatible project workloads.
    A Deployment rollback cannot undo SQL changes.
 
