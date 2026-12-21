@@ -11,10 +11,14 @@
  * discards it. Baseline messages received at or after it are not reported, but they are remembered as bounded digests of
  * their opaque IDs in the cursor (`x`), so a later update of one of them is not mistaken for new mail. A message that
  * arrives after the reference time but is not part of the baseline is reported when delta first shows it. Baseline items
- * never become events. The digests are dropped once the newest of them is outside the dedup horizon. When they do not fit
- * (`MAX_BASELINE_DIGESTS` or the cursor byte limit) the reference time moves up to the newest baseline response time and
- * the list is dropped: everything received before that is then suppressed, so an ambiguous message received in between is
- * never alerted (at most such a few messages are missed) and polling itself is unaffected.
+ * never become events. The digests are dropped once the newest of them is outside the six-day report horizon
+ * (`MAX_NEW_AGE_MS`, shorter than the seven-day database dedup). When they do not fit (`MAX_BASELINE_DIGESTS` or the
+ * cursor byte limit) the reference time moves up to the newest baseline response time and the list is dropped: everything received before that is then suppressed, so an ambiguous
+ * message received in between is never alerted (at most a few such messages are missed) and polling itself is unaffected.
+ * The new reference lies strictly beyond (one millisecond past) the latest covered time, which is the maximum of every
+ * covered receive time and response time seen so far, kept monotonic across pages and cursor continuations. The reference
+ * test is inclusive, so a baseline message received exactly at that time, or ahead of this clock, must not be left at or
+ * after the new reference.
  *
  * Subscriptions: payloads are never trusted for mail data. A subscription asks for `created` only, without resource data.
  * Reauthorization and renewal are one PATCH of `expirationDateTime`. `POST .../reauthorize` is never used, because
@@ -61,8 +65,9 @@ function parsePage(json: unknown, accountId: string) {
 
 /**
  * The cursor to store. Baseline digests are kept only while they fit and while some of them can still matter. Otherwise
- * the reference time moves up to `seenUntil` (an upper bound of their receive times), which suppresses all of them, and
- * every other message received before it, instead of remembering them.
+ * the reference time moves strictly beyond `seenUntil` (an upper bound of their receive times, so +1 ms because the
+ * reference test is inclusive), which suppresses all of them, and every other message received before it, instead of
+ * remembering them.
  */
 function graphCursor(mode: "base" | "delta", u: string, reference: number | undefined, seen: ReadonlySet<string>,
   seenUntil: number | undefined, now: number): GraphCursor {
@@ -72,7 +77,7 @@ function graphCursor(mode: "base" | "delta", u: string, reference: number | unde
     const full: GraphCursor = { ...head, x: [...seen], e: seenUntil };
     if (Buffer.byteLength(JSON.stringify({ v: 1, ...full })) <= MAX_CURSOR_BYTES) return full;
   }
-  return { ...head, b: Math.max(reference, seenUntil) };
+  return { ...head, b: Math.max(reference, seenUntil + 1) };
 }
 
 export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefined): Promise<Page> {
@@ -114,7 +119,12 @@ export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefi
     if (mode === "base") {
       // Silent, but remember what the baseline already showed after the reference time.
       for (const i of parsed.items) {
-        if (Number.isFinite(i.received) && i.received >= reference!) { seen.add(idDigest(i.id)); seenUntil = now; }
+        if (Number.isFinite(i.received) && i.received >= reference!) {
+          seen.add(idDigest(i.id));
+          // Never moves back: not across pages, not across a continuation, not when the clock steps back, and never below a
+          // receive time stamped ahead of this clock.
+          seenUntil = Math.max(seenUntil ?? 0, now, i.received);
+        }
       }
     } else {
       fresh = parsed.items.filter(i => Number.isFinite(i.received) && i.received >= reference! &&

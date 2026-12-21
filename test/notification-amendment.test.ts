@@ -274,6 +274,117 @@ describe("Graph baseline reference and remembered digests", () => {
     expect((await short.next()).cursor.x).toHaveLength(count);
   });
 
+  // Overflow must move the reference strictly beyond everything the baseline covered. The reference test is inclusive, so a
+  // baseline message received exactly at the new reference would otherwise be reported when delta returns it after an update.
+  describe("overflow reference lies strictly beyond the latest covered time", () => {
+    /** Answers each delta request in turn: sets the clock, then builds the body. The last step repeats. */
+    const script = (t: ReturnType<typeof mk>, steps: { clock: number; body: () => object }[]) => {
+      let i = 0;
+      t.net.on(isDelta, () => {
+        const step = steps[Math.min(i++, steps.length - 1)]!;
+        t.clock.t = step.clock;
+        return { status: 200, body: step.body() };
+      });
+    };
+    const ids = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => prefix + i);
+
+    it.each([0, 1000])("513 baseline messages over two pages, the last at the final response time (credential delay %i ms)", async wait => {
+      const t = mk({ wait });
+      const final = T0 + 4000;
+      script(t, [
+        { clock: T0 + 2000, body: () => ({ value: ids("p", 500).map(id => t.msg(id, T0 + 10)), "@odata.nextLink": nextLink("s1") }) },
+        { clock: final, body: () => ({ value: [...ids("q", 12).map(id => t.msg(id, T0 + 20)), t.msg("edge", final)], "@odata.deltaLink": deltaLink("d1") }) },
+      ]);
+      const base = await t.next();
+      expect(base.page.messageIds).toEqual([]);
+      expect(base.cursor.x).toBeUndefined();
+      expect(base.cursor.e).toBeUndefined();
+      expect(base.cursor.b).toBeGreaterThan(final);
+      expect(base.cursor.b).toBe(final + 1); // strictly beyond the message received at exactly the final response time
+      // The update of the message received at exactly the final response time is quiet, as is every other baseline message.
+      t.clock.t += 60_000;
+      const later = t.clock.t - 1000;
+      reply(t.net, { value: [t.msg("edge", final), t.msg("p3", T0 + 10), t.msg("q5", T0 + 20), t.msg("newer", later)], "@odata.deltaLink": deltaLink("d2") });
+      const delta = await t.next(base.cursor);
+      expect(delta.page.messageIds).toEqual(["m1:newer"]); // genuinely newer mail still reports
+      expect(delta.cursor).toMatchObject({ m: "delta", b: base.cursor.b });
+      // And the one at the next millisecond after the reference is not suppressed.
+      reply(t.net, { value: [t.msg("edge", final), t.msg("next-ms", base.cursor.b!)], "@odata.deltaLink": deltaLink("d3") });
+      expect((await t.next(delta.cursor)).page.messageIds).toEqual(["m1:next-ms"]);
+    });
+
+    it("byte overflow: a long continuation URL, with a message received at the final response time", async () => {
+      const t = mk();
+      const final = T0 + 3000;
+      const longLink = deltaLink("a".repeat(8000));
+      script(t, [
+        ...[0, 1, 2, 3].map(p => ({ clock: T0 + 500 * (p + 1), body: () => ({ value: ids("r" + p + "_", 100).map(id => t.msg(id, T0 + 10)), "@odata.nextLink": nextLink("s" + p) }) })),
+        { clock: final, body: () => ({ value: [...ids("w", 79).map(id => t.msg(id, T0 + 30)), t.msg("edge", final)], "@odata.deltaLink": longLink }) },
+      ]);
+      const base = await t.next();
+      expect(Buffer.byteLength(base.page.cursor)).toBeLessThanOrEqual(MAX_CURSOR_BYTES);
+      expect(base.cursor.x).toBeUndefined();
+      expect(base.cursor.b).toBe(final + 1);
+      // The delta link the engine stored is the long one, so the later syncs still follow it.
+      expect(base.cursor.u).toBe(longLink);
+      t.clock.t = final + 60_000;
+      reply(t.net, { value: [t.msg("edge", final), t.msg("r2_7", T0 + 10), t.msg("newer", final + 30_000)], "@odata.deltaLink": deltaLink("d2") });
+      expect((await t.next(base.cursor)).page.messageIds).toEqual(["m1:newer"]);
+    });
+
+    it("a receive time ahead of this clock (skew) is covered, whatever the response time says", async () => {
+      const t = mk();
+      const ahead = T0 + 45_000;
+      script(t, [
+        { clock: T0 + 1000, body: () => ({ value: ids("p", 500).map(id => t.msg(id, T0 + 10)), "@odata.nextLink": nextLink("s1") }) },
+        { clock: T0 + 2000, body: () => ({ value: [...ids("q", 12).map(id => t.msg(id, T0 + 20)), t.msg("skewed", ahead)], "@odata.deltaLink": deltaLink("d1") }) },
+      ]);
+      const base = await t.next();
+      expect(base.cursor.x).toBeUndefined();
+      expect(base.cursor.b).toBe(ahead + 1);
+      t.clock.t = T0 + 60_000; // the local clock has caught up with the skewed message by now
+      reply(t.net, { value: [t.msg("skewed", ahead), t.msg("p9", T0 + 10), t.msg("fresh", ahead + 1000)], "@odata.deltaLink": deltaLink("d2") });
+      expect((await t.next(base.cursor)).page.messageIds).toEqual(["m1:fresh"]);
+    });
+
+    it("unordered times, a clock that steps back and a continuation never move the reference backwards", async () => {
+      const t = mk();
+      const peak = T0 + 9000;
+      // First sync ends `more` in baseline mode: the newest message is on the first page, then only empty pages.
+      script(t, [
+        { clock: T0 + 3000, body: () => ({ value: [...ids("c", 199).map(id => t.msg(id, T0 + 40)), t.msg("peak", peak)], "@odata.nextLink": nextLink("s0") }) },
+        ...Array.from({ length: MAX_PAGE_REQUESTS - 1 }, (_, i) => ({ clock: T0 + 3500 + i, body: () => ({ value: [], "@odata.nextLink": nextLink("s" + (i + 1)) }) })),
+      ]);
+      const first = await t.next();
+      expect(first.page.more).toBe(true);
+      expect(first.cursor).toMatchObject({ m: "base", b: T0, e: peak });
+      expect(first.cursor.x).toHaveLength(200);
+      // Second sync: the clock was stepped back below the peak, and the later pages hold older messages. 600 digests overflow.
+      script(t, [
+        { clock: T0 + 500, body: () => ({ value: ids("d", 400).map(id => t.msg(id, T0 + 15)), "@odata.nextLink": nextLink("t1") }) },
+        { clock: T0 + 400, body: () => ({ value: [t.msg("early", T0 + 5)], "@odata.deltaLink": deltaLink("d1") }) },
+      ]);
+      const second = await t.next(first.cursor);
+      expect(second.cursor.x).toBeUndefined();
+      expect(second.cursor).toMatchObject({ m: "delta", b: peak + 1 });
+      t.clock.t = peak + 120_000;
+      reply(t.net, { value: [t.msg("peak", peak), t.msg("c7", T0 + 40), t.msg("d9", T0 + 15), t.msg("new", peak + 90_000)], "@odata.deltaLink": deltaLink("d2") });
+      expect((await t.next(second.cursor)).page.messageIds).toEqual(["m1:new"]);
+    });
+
+    it("keeps the digests, with a monotonic expiry bound, while everything fits", async () => {
+      const t = mk();
+      script(t, [
+        { clock: T0 + 3000, body: () => ({ value: [t.msg("a", T0 + 9000), t.msg("b", T0 + 40)], "@odata.nextLink": nextLink("s0") }) },
+        { clock: T0 + 1000, body: () => ({ value: [t.msg("c", T0 + 50)], "@odata.deltaLink": deltaLink("d1") }) },
+      ]);
+      const base = await t.next();
+      expect(base.cursor.b).toBe(T0);
+      expect(base.cursor.x).toHaveLength(3);
+      expect(base.cursor.e).toBe(T0 + 9000);
+    });
+  });
+
   it("prunes the remembered digests once the newest baseline message is outside the dedup horizon", async () => {
     const t = mk();
     reply(t.net, { value: [t.msg("kept", T0 + 5)], "@odata.deltaLink": deltaLink("d1") });
