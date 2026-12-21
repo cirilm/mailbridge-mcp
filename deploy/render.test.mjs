@@ -138,3 +138,50 @@ test('failed archive check preserves all dumps, success prunes oldest only', () 
     assert.deepEqual(dumps().slice(0,-1),before.slice(1));
   } finally { rmSync(dir,{recursive:true}); }
 });
+
+test('memory requests cover the app separately from migration and dependencies', () => {
+  assert.equal(app.containers[0].resources.requests.memory, '128Mi');
+  const others = [...app.initContainers, ...cron.jobTemplate.spec.template.spec.containers,
+    ...['postgres', 'valkey'].flatMap(role => get('Deployment', role).template.spec.containers)];
+  for (const c of others) assert.equal(c.resources.requests.memory, '64Mi');
+});
+
+test('Valkey probes scope CLI credentials to the first ping and fail closed', () => {
+  const cache = get('Deployment', 'valkey').template.spec.containers[0];
+  assert.deepEqual(cache.env, [{ name: 'VALKEYCLI_AUTH', valueFrom: {
+    secretKeyRef: { name: 'mailbridge-mcp-valkey', key: 'VALKEYCLI_AUTH' }
+  }}]);
+  const command = cache.readinessProbe.exec.command;
+  assert.deepEqual(cache.livenessProbe.exec.command, command);
+  assert.deepEqual(cache.startupProbe.exec.command, command);
+  const dir = mkdtempSync(join(tmpdir(), 'mailbridge-mcp-'));
+  try {
+    writeFileSync(join(dir, 'valkey-cli'), `#!/bin/sh
+set -e
+test "$#" = 1 && test "$1" = ping || exit 2
+if test ! -f first; then
+  test "$REDISCLI_AUTH" = "$EXPECTED"
+  test "$VALKEYCLI_AUTH" = "$EXPECTED"
+  : > first
+  echo "$AUTH_REPLY"
+  exit "$AUTH_STATUS"
+fi
+test "\${REDISCLI_AUTH+set}\${VALKEYCLI_AUTH+set}" = ""
+echo "$ANON_REPLY"
+exit "$ANON_STATUS"
+`, { mode: 0o700 });
+    const run = overrides => {
+      rmSync(join(dir, 'first'), { force: true });
+      execFileSync(command[0], command.slice(1), { cwd: dir, env: {
+        PATH: dir + ':/usr/bin:/bin', EXPECTED: 'synthetic input', VALKEYCLI_AUTH: 'synthetic input',
+        REDISCLI_AUTH: 'stale', AUTH_REPLY: 'PONG', ANON_REPLY: 'NOAUTH Authentication required.',
+        AUTH_STATUS: '0', ANON_STATUS: '0', ...overrides
+      }});
+    };
+    run({});
+    for (const failure of [{ AUTH_REPLY: 'NOAUTH' }, { ANON_REPLY: 'PONG' }, { ANON_REPLY: '' },
+      { AUTH_STATUS: '1' }, { ANON_STATUS: '1' }, { VALKEYCLI_AUTH: '' }]) {
+      assert.throws(() => run(failure));
+    }
+  } finally { rmSync(dir, { recursive: true }); }
+});

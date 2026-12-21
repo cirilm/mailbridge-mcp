@@ -44,7 +44,9 @@ Never pass credentials through argv, shell history, manifests, traces, tickets o
   allowlist. Include `SET`, `GETDEL`, `EVAL` and the commands called inside both scripts
   (`INCR`, `PEXPIRE`, `GET`, `DEL`). Permit `PING` for probes and only the client initialization
   commands needed by the pinned client, including `INFO` for readiness and `CLIENT SETINFO`
-  for identification. Avoid broad administrative grants.
+  for identification. Avoid broad administrative grants. The Valkey 8.1.3 Debian CLI
+  reads `REDISCLI_AUTH` for the authenticated probe. Keep the Secret key unchanged.
+  The probe clears both variables before checking that anonymous access fails.
 - `mailbridge-mcp-master` holds `MASTER_KEY`, 32 random bytes encoded as base64.
   Escrow the matching key version separately from dumps and the cluster. Losing it
   makes encrypted records unusable. Never regenerate it during restore.
@@ -58,7 +60,8 @@ Never pass credentials through argv, shell history, manifests, traces, tickets o
 
 1. Release owner verifies approval, target, resource names, label ownership, capacity,
    storage recovery guarantees, DNS, fixed ClusterIssuer `letsencrypt-prod`, IngressClass
-   `traefik` and TLS entrypoint. Compare the 64Mi memory requests against measured startup
+   `traefik` and TLS entrypoint. Compare memory requests (128Mi for the app, 64Mi for
+   each other container) against measured startup
    and steady-state usage, including concurrent backups. Stop for sizing review if
    requests understate demand or limits leave insufficient headroom. Check for conflicting
    routes, injected sidecars, additive network policies and other pods matching selectors.

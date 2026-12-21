@@ -44,7 +44,7 @@ function container(role, image, memory, options) {
     name: name(role), image,
     securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true,
       capabilities: { drop: ['ALL'] } },
-    resources: { requests: { cpu: '50m', memory: '64Mi' }, limits: { cpu: '1', memory } },
+    resources: { requests: { cpu: '50m', memory: role === 'app' ? '128Mi' : '64Mi' }, limits: { cpu: '1', memory } },
     ...options
   };
 }
@@ -158,7 +158,12 @@ ALTER DATABASE mailbridge OWNER TO mailbridge;
         '--maxmemory', '160mb', '--maxmemory-policy', 'noeviction'],
       volumeMounts: [mount('auth', '/auth', true), mount('data', '/data')],
       env: [secret('VALKEYCLI_AUTH', 'valkey')],
-      ...probes({ exec: { command: ['sh', '-ec', 'test "$(valkey-cli ping)" = PONG && unset VALKEYCLI_AUTH && case "$(valkey-cli ping)" in NOAUTH*) exit 0;; *) exit 1;; esac'] } })
+      ...probes({ exec: { command: ['sh', '-ec', `test -n "$VALKEYCLI_AUTH"
+reply=$(REDISCLI_AUTH="$VALKEYCLI_AUTH" valkey-cli ping)
+test "$reply" = PONG
+unset REDISCLI_AUTH VALKEYCLI_AUTH
+reply=$(valkey-cli ping)
+case "$reply" in NOAUTH*) exit 0;; *) exit 1;; esac`] } })
     }), [{ name: 'auth', secret: { secretName: name('valkey'), defaultMode: 288,
       items: [{ key: 'users.acl', path: 'users.acl' }] } }, tmp('data')]));
 
