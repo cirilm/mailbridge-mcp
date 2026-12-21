@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync,
+import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync,
   unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { split, publish } from './split.mjs';
@@ -88,6 +88,11 @@ elif 'create' in args:
 else: sys.exit(2)
 `;
 
+function replaceOnce(source, expected, replacement) {
+  assert.equal(source.split(expected).length, 2, 'Expected exactly one occurrence of ' + expected);
+  return source.replace(expected, () => replacement);
+}
+
 function setup(t) {
   const temp = realpathSync(mkdtempSync(tmpdir() + '/mailbridge-'));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
@@ -99,10 +104,12 @@ function setup(t) {
   for (const name of ['lock', 'kubeconfig', 'mode', 'live', 'calls']) put(name, '');
   put('kubectl', stub);
   chmodSync(path('kubectl'), 0o700);
-  put('wrapper', local('mailbridge-deploy')
-    .replace('/etc/mailbridge-deploy', root).replace('/usr/local/bin/kubectl', path('kubectl'))
-    .replace('OWNER = 0', 'OWNER = ' + process.getuid())
-    .replace('in path.parents:', 'in list(path.parents)[:2]:'));
+  let wrapper = local('mailbridge-deploy');
+  assert.match(wrapper, /^KUBECTL = ROOT \/ 'kubectl'$/m);
+  wrapper = replaceOnce(wrapper, '/etc/mailbridge-deploy', root);
+  wrapper = replaceOnce(wrapper, 'OWNER = 0', 'OWNER = ' + process.getuid());
+  wrapper = replaceOnce(wrapper, 'in path.parents:', 'in list(path.parents)[:2]:');
+  put('wrapper', wrapper);
   chmodSync(path('wrapper'), 0o700);
   function run(command, success = false) {
     const result = spawnSync(path('wrapper'), command.split(' '), {
@@ -144,6 +151,23 @@ test('closed argv, trust checks, integrity, prerequisites and replay', t => {
   assert.deepEqual(calls(), []);
 });
 
+test('kubectl must be a private single-link regular file with mode 0700', t => {
+  const { path, run, calls } = setup(t);
+  const binary = path('kubectl');
+  for (const mode of [0o755, 0o750, 0o500, 0o600]) {
+    chmodSync(binary, mode);
+    run('status');
+  }
+  chmodSync(binary, 0o700);
+  renameSync(binary, path('original'));
+  symlinkSync(path('original'), binary);
+  run('status');
+  unlinkSync(binary);
+  linkSync(path('original'), binary);
+  run('status');
+  assert.deepEqual(calls(), []);
+});
+
 test('unknown resource kind fails even with matching checksums', t => {
   const { path, put, run, calls } = setup(t);
   const bytes = read(path('bootstrap.jsonl')).replace('"kind":"NetworkPolicy"', '"kind":"Secret"');
@@ -157,7 +181,7 @@ test('unknown resource kind fails even with matching checksums', t => {
 
 test('timeout and interruption stop preflight with a fixed error', t => {
   const { path, put, run, authorize, calls } = setup(t);
-  put('wrapper', read(path('wrapper')).replace('timeout=60', 'timeout=1'));
+  put('wrapper', replaceOnce(read(path('wrapper')), 'timeout=60', 'timeout=1'));
   for (const mode of ['timeout', 'interrupt']) {
     put('mode', mode);
     authorize('bootstrap');

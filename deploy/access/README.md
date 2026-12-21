@@ -43,15 +43,28 @@ the offline validator. Never run checkout code as root or accept caller uploads.
    Workload creation could indirectly read unrelated credentials or affect neighbors.
    Require effective admission restrictions for this identity enforcing the approved
    names, references, selectors, workload specs and host. Stop if isolation is uncertain.
-2. Verify trusted system Python 3.9+ with isolated mode, a compatible standalone
-   regular kubectl binary at `/usr/local/bin/kubectl`, strict server field validation,
-   dry-run support, API discovery and templates on a disposable equivalent system.
+2. Obtain a compatible standalone kubectl binary for the server architecture
+   from a trusted release source. Verify its provenance and SHA-256 against an
+   independently authenticated release digest. Keep the verified regular file in
+   root-controlled staging. Leave the shared `/usr/local/bin/kubectl` symlink and
+   its target unchanged. On a disposable equivalent system verify trusted system
+   Python 3.9+ with isolated mode, the selected client, strict server field
+   validation, dry-run support, API discovery and templates.
    Use a self-contained kubeconfig with no exec, plugins, external files or proxy.
    Keep the installation, parent directories and dependencies root-controlled,
    without symlinks, writable ACLs, other writers or caller access to credentials.
 3. Install reviewed `mailbridge-deploy` as root:root mode 0755 in
    `/usr/local/sbin/`. Create fresh local `/etc/mailbridge-deploy` root:root 0700,
-   also the private kubectl home. Install `kubeconfig`, `bootstrap.jsonl`, `app.jsonl`,
+   also the private kubectl home. As administrator, set `VERIFIED_KUBECTL` to
+   the absolute path of the verified standalone file and install a private copy.
+
+   ```sh
+   install -o root -g root -m 0700 -- "$VERIFIED_KUBECTL" /etc/mailbridge-deploy/kubectl
+   ```
+
+   Confirm the installed SHA-256 matches the authenticated digest and the copy
+   is a root:root regular file with one link and mode exactly 0700. The wrapper
+   uses only this path. Install `kubeconfig`, `bootstrap.jsonl`, `app.jsonl`,
    `ingress.jsonl`, `SHA256SUMS` and an empty regular `lock` there as single-link
    root:root 0600 files. Verify installed bytes and ownership. Never replace the lock
    or edit files during operation. Coordinate administrator actions under the same
@@ -61,6 +74,8 @@ the offline validator. Never run checkout code as root or accept caller uploads.
    under `/etc/sudoers.d/mailbridge-deploy` (no dot), then validate the entire policy.
    Verify exactly seven invocation forms and no alternate privileged access.
    Run from a trusted directory. Remove the grant and retire credentials after use.
+   Once all invocations have ended, remove the private copy under the exclusive
+   lock at retirement. Leave the shared client and its target untouched.
 
 ## Operating gates
 
