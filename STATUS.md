@@ -5,8 +5,8 @@ Updated 21 December 2026 (v0.1.0).
 **Early development.** The P0 read path is implemented end to end in code: own-mailbox OAuth onboarding and token
 refresh for Gmail and Microsoft 365, `search_messages`, `get_message` and `get_attachment`, wired into one server.
 Local verification passed with PostgreSQL, Valkey and an HTTPS S3-compatible bucket using synthetic mail.
-**The live Gmail read path passed on 21 December 2026**, including repeat attachment downloads.
-Microsoft 365 live verification, Gmail search edge cases and live reconnect and revocation checks remain open.
+**The Gmail and Microsoft 365 read paths passed live checks on 21 December 2026**, including repeat
+attachment downloads. Search edge cases, reconnect and revocation still need live checks.
 No provider can create a draft or send a message. MailBridge is not ready for production.
 
 ## What works in the code
@@ -80,14 +80,14 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
 - Onboarding connects own mailboxes only, read-only: no shared mailboxes (Microsoft `Mail.Read.Shared` is not requested),
   and no write scope until drafts and sending (P1) are built, which needs a new consent per mailbox.
 - IMAP has no read path and returns `not_implemented`.
-- **Automated tests simulate provider responses.** Gmail date boundaries and Graph consent, search ranking and paging still need live checks.
+- **Automated tests simulate provider responses.** Live checks covered ordinary pagination. Gmail date
+  boundaries and Microsoft Graph `$search` ranking and pagination still need live checks.
 
 ## Open work
 
 | Area | Current limitation | Next step |
 | --- | --- | --- |
-| Onboarding | The database and lock checks passed with simulated provider responses. Operators provision MCP tokens in SQL. | Verify browser consent, refresh, reconnect and revocation with each provider. |
-| Live verification | Gmail passed through repeat attachment downloads. | Verify the full Microsoft 365 read path and test reconnect and revocation live. |
+| Onboarding | Operators provision MCP tokens in SQL. Consent and forced refresh passed live for both providers. | Verify reconnect and revocation with each provider. |
 | Search and retrieval | Gmail search metadata is heuristic (see above). IMAP has no read path. Gmail shared mailboxes are not supported. | Confirm the heuristics live, then add IMAP and shared Gmail access. |
 | Attachments | Local HTTPS storage passed. Link expiry was observed. Automatic object expiry was not observed. | Verify lifecycle deletion and prefix-specific permissions on the intended storage service. |
 | Drafts | `create_draft` accepts attachments but omits them from the adapter input. | Pass attachments through or reject unsupported inputs explicitly before enabling drafts. |
@@ -96,12 +96,18 @@ No provider can create a draft or send a message. MailBridge is not ready for pr
 
 ## Next milestone
 
-For Microsoft 365, follow the
-[local onboarding guide](README.md#connect-a-mailbox-local-onboarding), renew access, page through results,
-open a message and retrieve a known attachment. Check Gmail date boundaries and search heuristics,
-then verify reconnect and revocation with live providers.
+Check Microsoft Graph `$search` ranking and pagination, Gmail date boundaries and search heuristics,
+then verify reconnect and revocation with both providers.
 
 ## Verification
+
+### Live Microsoft 365 verification
+
+On 21 December 2026, revision `69c79b0` passed Chrome consent, mailbox search, forced token refresh,
+pagination to a distinct second page and message retrieval through the MCP client. Two downloads
+of the same attachment returned identical, nonempty bytes. The message and attachment IDs and
+filenames matched across reads. Each download reported the correct decoded byte count.
+Graph listed a larger size in the message's attachment metadata.
 
 ### Live Gmail verification
 

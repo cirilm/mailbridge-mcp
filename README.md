@@ -33,7 +33,8 @@ See [docs/architecture.md](docs/architecture.md) for the full design and [docs/t
 Requirements: Node.js 22+, a dedicated PostgreSQL database and a dedicated Redis/Valkey for MailBridge.
 
 > The read path passed [local service verification](STATUS.md#local-service-verification) with PostgreSQL,
-> Valkey and HTTPS S3-compatible storage. Gmail and Microsoft 365 responses were simulated.
+> Valkey and HTTPS S3-compatible storage. Separate [live mailbox checks](STATUS.md#verification)
+> passed for Gmail and Microsoft 365 through repeat attachment downloads.
 
 ```bash
 git clone <repo-url> mailbridge-mcp && cd mailbridge-mcp
@@ -173,8 +174,8 @@ bucket: treat the bucket with the same care as the mailbox.
 
 ### Known limitations
 
-- On 21 December 2026, live Gmail checks passed for consent, search, forced token refresh, pagination,
-  message retrieval and repeat attachment downloads. Microsoft 365 live verification is pending.
+- Microsoft Graph can list a larger attachment size in `get_message` than the decoded file size.
+  Use `get_attachment.size_bytes` for the actual file size.
 - Read-only: no drafts, no sending, no write scope is requested. Growing into P1 needs new consents.
 - One own mailbox per onboarding; no shared mailboxes through onboarding, IMAP has no read path.
 - Static bearer tokens (no OAuth 2.1 for MCP clients yet) and no token-management CLI.
