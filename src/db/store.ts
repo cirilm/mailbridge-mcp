@@ -1,3 +1,4 @@
+import { identityEnabled } from "./identity.js";
 import { accountQuery, attachProvision } from "./imap.js";
 import { createHash } from "node:crypto";
 import type pg from "pg";
@@ -33,10 +34,13 @@ export class Store {
     this.writes = new WriteStore(pool);
   }
 
+  /** The legacy user-only interface cannot safely represent partial grants. */
   async userForToken(bearer: string): Promise<string | null> {
     const hash = createHash("sha256").update(bearer).digest("hex");
     const r = await this.pool.query<{ user_id: string }>(
-      "SELECT user_id FROM mcp_tokens WHERE token_hash = $1 AND revoked_at IS NULL",
+      `SELECT user_id FROM mcp_tokens JOIN users u USING(user_id) LEFT JOIN identities i USING(user_id)
+       WHERE token_hash = $1 AND revoked_at IS NULL AND u.disabled_at IS NULL AND i.disabled_at IS NULL
+         AND scopes @> ARRAY['read','connect','draft','send']`,
       [hash],
     );
     return r.rows[0]?.user_id ?? null;
@@ -85,8 +89,8 @@ export class Store {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      const user = await client.query("SELECT user_id FROM users WHERE user_id = $1 FOR NO KEY UPDATE", [input.userId]);
-      if (user.rows.length === 0) {
+      const user = await client.query("SELECT user_id FROM users WHERE user_id = $1 AND disabled_at IS NULL FOR UPDATE", [input.userId]);
+      if (user.rows.length === 0 || !await identityEnabled(client, input.userId)) {
         await client.query("ROLLBACK");
         return { kind: "rejected" };
       }

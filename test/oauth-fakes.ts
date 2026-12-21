@@ -222,7 +222,7 @@ export class FakePg {
       return ok();
     }
 
-    if (sql === "SELECT user_id FROM mcp_tokens WHERE token_hash = $1 AND revoked_at IS NULL") {
+    if (sql.startsWith("SELECT user_id FROM mcp_tokens JOIN users")) {
       const user = this.tokens.get(String(p[0]));
       return ok(user === undefined ? [] : [{ user_id: user }]);
     }
@@ -249,7 +249,9 @@ export class FakePg {
       return ok(a ? [{ credentials: a.credentials }] : []);
     }
 
-    if (sql === "SELECT user_id FROM users WHERE user_id = $1 FOR NO KEY UPDATE") {
+    if (sql === "SELECT disabled_at FROM identities WHERE user_id=$1 FOR SHARE") return ok();
+    if (sql === "SELECT user_id FROM users WHERE user_id = $1 FOR NO KEY UPDATE" ||
+        sql === "SELECT user_id FROM users WHERE user_id = $1 AND disabled_at IS NULL FOR UPDATE") {
       const user = String(p[0]);
       if (!this.users.has(user)) return ok();
       const me = tx?.id;

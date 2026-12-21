@@ -81,6 +81,41 @@ describe.skipIf(!bin)("isolated PostgreSQL approval transactions", () => {
     expect(JSON.stringify(audit)).not.toMatch(/example.test|private|body/);
     expect(audit.find((r) => r.result === "sending").recipient_hashes).toHaveLength(2);
   });
+  describe.each(["users", "identities"])("disablement in %s", (table) => {
+    beforeEach(async () => {
+      await pool.query(`INSERT INTO identities(issuer,subject,user_id,provider,google_sub)
+        VALUES ('issuer','subject','u','google','123')`);
+    });
+    const disable = () => pool.query(`UPDATE ${table} SET disabled_at=now() WHERE user_id='u'`);
+
+    it.each(["pending", "approved", "sending"])("checks authority at %s and preserves started outcomes", async phase => {
+      const input = await deliver();
+      const adapter = new GmailAdapter();
+      const read = vi.spyOn(adapter, "getDraft").mockImplementation(async () => {
+        if (phase === "approved") await disable();
+        return draft();
+      });
+      const send = vi.spyOn(adapter, "sendDraft").mockImplementation(async () => {
+        await disable();
+        return { messageId: "sent-id" };
+      });
+      const service = new ApprovalService(store.writes, { requestApproval: vi.fn(), finalize: vi.fn() },
+        () => adapter, userId => ({
+          userId, getAccount: id => store.getAccount(userId, id), listAccounts: async () => [],
+          credentialsFor: async () => ({}), audit: async () => undefined,
+        }));
+      if (phase === "pending") {
+        await disable();
+        await expect(service.onDecision(input)).rejects.toThrow("Approval decision not recorded");
+        expect(read).not.toHaveBeenCalled();
+      } else {
+        await service.onDecision(input);
+      }
+      expect(send).toHaveBeenCalledTimes(phase === "sending" ? 1 : 0);
+      expect(await status()).toBe(phase === "sending" ? "sent" : phase === "approved" ? "failed" : "pending");
+      await expect(store.writes.begin(account)).rejects.toMatchObject({ code: "policy_blocked" });
+    });
+  });
   it("rechecks policy and rules under lock even after approval", async () => {
     const input = await deliver();
     const intent = (await store.writes.decide(input))!;

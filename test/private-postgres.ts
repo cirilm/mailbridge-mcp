@@ -7,7 +7,7 @@ import { afterAll, beforeAll } from "vitest";
 export const bin = process.env.MAILBRIDGE_TEST_PG_BIN;
 
 /** Each suite owns its cluster. No TCP, inherited database configuration or shared test data. */
-export function privatePostgres() {
+export function privatePostgres(through005 = false) {
   let dir: string;
   let pool: pg.Pool;
   let running = false;
@@ -23,7 +23,9 @@ export function privatePostgres() {
     pool = new pg.Pool({ host: dir, database: "postgres", user: "test", port: 5432, ssl: false });
     for (const migration of ["001_init", "002_approvals", "003_telegram_prompt_claims", "004_telegram_recovery", "005_imap"]) {
       await pool.query(readFileSync("src/db/migrations/" + migration + ".sql", "utf8"));
+      await pool.query("INSERT INTO schema_migrations(name) VALUES ($1)", [migration + ".sql"]);
     }
+    if (!through005) await pool.query(readFileSync("src/db/migrations/006_identities.sql", "utf8"));
   }, 30000);
   afterAll(async () => {
     await pool?.end();

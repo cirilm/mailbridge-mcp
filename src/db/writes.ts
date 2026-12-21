@@ -1,3 +1,4 @@
+import { identityEnabled } from "./identity.js";
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { AdapterError } from "../adapters/errors.js";
@@ -43,8 +44,8 @@ async function charge(c: Client, a: Account, op: keyof typeof limits) {
 }
 
 async function lockOwner(c: Client, id: string, bound = false) {
-  const user = (await c.query("SELECT telegram_chat,telegram_user_id FROM users WHERE user_id=$1 FOR UPDATE", [id])).rows[0];
-  if (!user || (bound && (!user.telegram_user_id || user.telegram_chat !== user.telegram_user_id))) {
+  const user = (await c.query("SELECT telegram_chat,telegram_user_id FROM users WHERE user_id=$1 AND disabled_at IS NULL FOR UPDATE", [id])).rows[0];
+  if (!user || !await identityEnabled(c, id) || (bound && (!user.telegram_user_id || user.telegram_chat !== user.telegram_user_id))) {
     throw new AdapterError("policy_blocked");
   }
 }
@@ -153,9 +154,9 @@ export class WriteStore {
         typeof messageId !== "string" || ![chatId, messageId].every((v) => /^[1-9]\d{0,19}$/.test(v)) ||
         (decision !== "approve" && decision !== "reject")) return;
     return this.transaction(async (c) => {
-      const owner = (await c.query(`SELECT user_id FROM users WHERE telegram_user_id=$1 AND telegram_chat=$2
+      const owner = (await c.query(`SELECT user_id FROM users WHERE telegram_user_id=$1 AND telegram_chat=$2 AND disabled_at IS NULL
         FOR UPDATE`, [telegramUserId, chatId])).rows[0];
-      if (!owner) return;
+      if (!owner || !await identityEnabled(c, owner.user_id)) return;
       const userId = String(owner.user_id);
       const params = [userId, approvalId, telegramUserId, chatId, messageId];
       const delivery = await c.query(`SELECT FROM telegram_deliveries WHERE user_id=$1 AND approval_id=$2
@@ -195,7 +196,8 @@ export class WriteStore {
 
   async finish(userId: string, approvalId: string, expected: "pending" | "approved" | "sending", outcome: Outcome, messageId?: string) {
     return this.transaction(async (c) => {
-      await lockOwner(c, userId);
+      // Record the result even if the owner was disabled during provider I/O.
+      await c.query("SELECT FROM users WHERE user_id=$1 FOR UPDATE", [userId]);
       const result = await c.query(`UPDATE send_intents SET status=$4,provider_message_id=$5
         WHERE user_id=$1 AND approval_id=$2 AND status=$3 RETURNING account_id`, [userId, approvalId, expected, outcome, messageId]);
       if (!result.rows[0]) return false;

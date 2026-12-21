@@ -541,10 +541,11 @@ describe("reconnect", () => {
     await callback(srv, "gmail", await begin(srv, "gmail"));
     const sql = h.pg.statements;
     expect(sql[0]).toBe("BEGIN");
-    expect(sql[1]).toBe("SELECT user_id FROM users WHERE user_id = $1 FOR NO KEY UPDATE");
-    expect(sql[2]).toContain("FROM accounts WHERE user_id = $1 AND lower(address) = $2 FOR UPDATE");
-    expect(sql[3]).toContain("UPDATE accounts SET credentials = $3");
-    expect(sql[4]).toBe("COMMIT");
+    expect(sql[1]).toBe("SELECT user_id FROM users WHERE user_id = $1 AND disabled_at IS NULL FOR UPDATE");
+    expect(sql[2]).toContain("FROM identities WHERE user_id=$1 FOR SHARE");
+    expect(sql[3]).toContain("FROM accounts WHERE user_id = $1 AND lower(address) = $2 FOR UPDATE");
+    expect(sql[4]).toContain("UPDATE accounts SET credentials = $3");
+    expect(sql[5]).toBe("COMMIT");
   });
 
   it("rolls back and reports a fixed error when the database fails mid-transaction", async () => {
