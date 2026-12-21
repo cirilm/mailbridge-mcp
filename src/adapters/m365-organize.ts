@@ -1,3 +1,4 @@
+import { AdapterError } from "./errors.js";
 import { z } from "zod";
 import { isSafeGraphId } from "./m365-query.js";
 import type { Folder } from "./organization.js";
@@ -5,9 +6,10 @@ import { handle, http, Organizer, requireSafe, safeName, writable, type HttpOpti
 
 const base = "https://graph.microsoft.com/v1.0/me";
 const folders = base + "/mailFolders";
-const blocked = ["deleteditems", "junkemail", "recoverableitemsdeletions", "drafts", "outbox", "sentitems"];
-const aliases = new Set([...blocked, "msgfolderroot", "archive", "inbox", "conversationhistory", "clutter",
-  "conflicts", "localfailures", "serverfailures", "syncissues", "searchfolders", "scheduled", "snoozed"]);
+const requiredDenied = ["deleteditems", "junkemail", "drafts", "outbox", "sentitems"];
+const optionalDenied = ["recoverableitemsdeletions", "clutter", "conflicts", "conversationhistory",
+  "localfailures", "scheduled", "searchfolders", "serverfailures", "syncissues"];
+const aliases = new Set([...requiredDenied, ...optionalDenied, "msgfolderroot", "archive", "inbox", "snoozed"]);
 const graphId = z.string().refine(isSafeGraphId);
 const identity = z.object({ id: graphId });
 const entry = identity.extend({
@@ -24,14 +26,26 @@ export class M365OrganizationAdapter extends Organizer {
   private async destinations(op: Operation) {
     const request = http(op, this.options);
     const resolve = async (alias: string) => identity.parse(await request(folders + "/" + alias + "?$select=id")).id;
+    const optional = async (alias: string) => {
+      try { return await resolve(alias); }
+      catch (error) {
+        if (error instanceof AdapterError && error.code === "not_found") return undefined;
+        throw error;
+      }
+    };
     const [root, archive, inbox] = await Promise.all([
-      resolve("msgfolderroot"), resolve("archive"), resolve("inbox"),
+      resolve("msgfolderroot"), optional("archive"), resolve("inbox"),
     ]);
     const denied: string[] = [];
+    const blocked = [...requiredDenied, ...optionalDenied];
     for (let i = 0; i < blocked.length; i += 3) {
-      denied.push(...await Promise.all(blocked.slice(i, i + 3).map(resolve)));
+      const ids = await Promise.all(blocked.slice(i, i + 3).map(alias =>
+        optionalDenied.includes(alias) ? optional(alias) : resolve(alias)));
+      denied.push(...ids.filter(id => id !== undefined));
     }
-    requireSafe(new Set([root, archive, inbox, ...denied]).size === 3 + denied.length);
+    const resolved = [root, inbox, ...denied];
+    if (archive !== undefined) resolved.push(archive);
+    requireSafe(new Set(resolved).size === resolved.length);
     const seen = new Set([root]);
     const queue = [root];
     const result: (Folder & { providerId: string })[] = [];
@@ -69,10 +83,17 @@ export class M365OrganizationAdapter extends Organizer {
   protected async mutate(op: Mutation) {
     const { change, id } = op;
     requireSafe(isSafeGraphId(id) && (change.tool === "archive_message" || change.tool === "move_message"));
-    const dest = (await this.destinations(op)).find(f => change.tool === "archive_message"
+    const choices = await this.destinations(op);
+    const dest = choices.find(f => change.tool === "archive_message"
       ? f.role === "archive" : f.id === change.folderId);
     requireSafe(dest);
-    const response = await http(op, this.options)(base + "/messages/" + id + "/move", { destinationId: dest.providerId });
+    const request = http(op, this.options);
+    const message = base + "/messages/" + id;
+    const source = identity.extend({ parentFolderId: graphId, isDraft: z.literal(false) })
+      .parse(await request(message + "?$select=id,parentFolderId,isDraft"));
+    requireSafe(source.id === id && source.parentFolderId !== dest.providerId &&
+      choices.some(f => f.providerId === source.parentFolderId));
+    const response = await request(message + "/move", { destinationId: dest.providerId });
     const moved = identity.extend({ parentFolderId: z.literal(dest.providerId) }).parse(response);
     requireSafe(moved.id !== id);
     return moved.id;

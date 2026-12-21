@@ -62,6 +62,8 @@ function destinations(op: Operation, c: Connection, entries: ListResponse[], cli
   const foreign = [...(namespaces?.shared || []), ...(namespaces?.other || [])];
   const seen = new Set<string>();
   const blocked = new Set([c.sentFolder, c.draftsFolder].filter(Boolean).map(s => s!.toLowerCase()));
+  // ImapFlow can normalize multiple raw archive flags to one specialUse.
+  const archives = entries.filter(f => hasFlag(f.flags, "\\Archive"));
   for (const f of entries) {
     requireSafe(!seen.has(f.path));
     seen.add(f.path);
@@ -80,6 +82,7 @@ function destinations(op: Operation, c: Connection, entries: ListResponse[], cli
   }).map(f => ({
     id: handle(op.account, f.path, scope), name: f.path, kind: "folder" as const,
     role: f.path === "INBOX" ? "inbox" as const :
+      archives.length === 1 && archives[0] === f &&
       f.specialUse === "\\Archive" && f.specialUseSource === "extension" ? "archive" as const : undefined,
     writable: writable(op.account) && c.organize === true && supported(client),
     wire: f.pathAsListed,

@@ -17,7 +17,7 @@ const scope = scopeFor(a, authorize({ provision: () => settings }, a, creds));
 const messageId = "box:" + encode(scope, { folder: "INBOX", validity: 55, uid: 3 });
 const change = { tool: "archive_message" as const, messageId };
 
-function fixture(caps = "MOVE UIDPLUS", reply = "* OK [COPYUID 66 3 9] done\r\n", status = "OK done") {
+function fixture(caps = "MOVE UIDPLUS", reply = "* OK [COPYUID 66 3 9] done\r\n", status = "OK done", extra: string[] = []) {
   const commands: string[] = [];
   const adapter = new ImapOrganizationAdapter({
     provision: account => account === a ? settings : undefined,
@@ -39,7 +39,7 @@ function fixture(caps = "MOVE UIDPLUS", reply = "* OK [COPYUID 66 3 9] done\r\n"
               if (command === "NAMESPACE") answer = '* NAMESPACE (("" "/")) (("Others/" "/")) (("Shared/" "/"))\r\n';
               if (command === 'LIST "" ""') answer = '* LIST () "/" ""\r\n';
               else if (command.startsWith("LIST ")) {
-                answer = [...(caps.includes("NAMESPACE") ? ['() "/" "Shared/Team"', '() "/" "Others/Team"'] : []),
+                answer = [...extra, ...(caps.includes("NAMESPACE") ? ['() "/" "Shared/Team"', '() "/" "Others/Team"'] : []),
                   '() "/" "INBOX"', '(\\Archive) "/" "File Box"', '() "/" "Configured"',
                   '() "/" "Trash/Sub"', '() "/" "Junk E-mail"', '(\\Noselect) "/" "Container"',
                   '(\\Trash) "/" "Corbeille"', '() "/" "Corbeille/Sub"', '(\\Sent) "/" "A"',
@@ -112,4 +112,13 @@ it("excludes shared and other-user namespaces even under an empty personal prefi
   const folders = await adapter.listFolders(a, creds);
   expect(commands).toContain("NAMESPACE");
   expect(folders.map(f => f.name).sort()).toEqual(["File Box", "INBOX"]);
+});
+
+it("refuses ambiguous raw archive flags even when ImapFlow selects just one specialUse", async () => {
+  const { adapter, mutations } = fixture(undefined, undefined, undefined, ['(\\Archive) "/" "Second"']);
+  const folders = await adapter.listFolders(a, creds);
+  expect(folders.map(f => f.name).sort()).toEqual(["File Box", "INBOX", "Second"]);
+  expect(folders.some(f => f.role === "archive")).toBe(false);
+  expect(await adapter.organize(a, creds, change)).toEqual({ outcome: "rejected" });
+  expect(mutations()).toEqual([]);
 });

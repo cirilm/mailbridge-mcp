@@ -87,14 +87,19 @@ it("never retries an uncertain HTTP mutation, including cancellation or a stalle
   }
 }, 2000);
 
+const optionalSystem = ["clutter", "conflicts", "conversationhistory", "localfailures",
+  "scheduled", "searchfolders", "serverfailures", "syncissues"];
+
 function microsoft(response: object = { id: "new", parentFolderId: "f2" }) {
   const ids = new Map(["msgfolderroot", "inbox", "archive", "deleteditems", "junkemail",
-    "recoverableitemsdeletions", "drafts", "outbox", "sentitems"].map((key, i) => [key, "f" + i]));
+    "recoverableitemsdeletions", "drafts", "outbox", "sentitems", ...optionalSystem].map((key, i) => [key, "f" + i]));
   const folder = (id: string, parentFolderId = "f0", displayName = "Localized", childFolderCount = 0) =>
     ({ id, parentFolderId, displayName, isHidden: false, childFolderCount });
   const state = {
-    root: [...Array.from(ids.values()).slice(1).map(id => folder(id)), folder("work", "f0", "Work", 1),
-      folder("junkEmail"), folder("recoverableItemsPurges"), folder("unsafe", "f0", "Deleted Items")],
+    source: { id: "abc", parentFolderId: "f1", isDraft: false } as object,
+    overrides: new Map<string, number | object>(),
+    root: [...Array.from(ids.values()).slice(1).map((id, i) => folder(id, "f0", "Localized", i >= 2 ? 1 : 0)), folder("work", "f0", "Work", 1),
+      folder("junkEmail"), folder("snoozed"), folder("recoverableItemsPurges"), folder("unsafe", "f0", "Deleted Items")],
     child: [folder("nested", "work", "Team")],
   };
   const posts: unknown[] = [];
@@ -108,13 +113,17 @@ function microsoft(response: object = { id: "new", parentFolderId: "f2" }) {
     reads.push(path);
     if (path.endsWith("/mailFolders")) return Response.json({ value: state.root });
     if (path.endsWith("/work/childFolders")) return Response.json({ value: state.child });
-    return Response.json({ id: ids.get(path.split("/").pop()!) });
+    if (path.endsWith("/messages/abc")) return Response.json(state.source);
+    const alias = path.split("/").pop()!;
+    const override = state.overrides.get(alias);
+    if (typeof override === "number") return new Response(null, { status: override });
+    return Response.json(override ?? { id: ids.get(alias) });
   } });
-  return { adapter, posts, reads, state };
+  return { adapter, posts, reads, state, ids };
 }
 
 it("excludes resolved Graph system folders, raw aliases and their subtrees, then rechecks ancestry", async () => {
-  const { adapter, state, posts, reads } = microsoft({ id: "next", parentFolderId: "nested" });
+  const { adapter, state, posts, reads, ids } = microsoft({ id: "next", parentFolderId: "nested" });
   const choices = await adapter.listFolders(graph, creds);
   expect(choices.map(f => f.name)).toEqual(["Localized", "Localized", "Work", "Team"]);
   const move = { tool: "move_message" as const, messageId, folderId: choices[3]!.id };
@@ -122,7 +131,7 @@ it("excludes resolved Graph system folders, raw aliases and their subtrees, then
   state.child[0]!.parentFolderId = "f3";
   expect(await adapter.organize(graph, creds, move)).toEqual({ outcome: "rejected" });
   state.child = [];
-  for (const id of ["f3", "f4", "f5", "f6", "f7", "f8", "recoverableItemsPurges", "junkEmail", "nested"]) {
+  for (const id of [...Array.from(ids.values()).slice(3), "snoozed", "recoverableItemsPurges", "junkEmail", "nested"]) {
     expect(await adapter.organize(graph, creds, { ...move, folderId: handle(graph, id) })).toEqual({ outcome: "rejected" });
   }
   expect(reads.filter(r => r.includes("/childFolders")).every(r => r.endsWith("/work/childFolders"))).toBe(true);
@@ -143,5 +152,53 @@ it("requires a fresh destination-bound Graph ID after archive", async () => {
 it("reports a definitive permission refusal without retry", async () => {
   const { adapter, posts } = google(async () => new Response(null, { status: 403 }));
   expect(await adapter.organize(gmail, creds, archive)).toEqual({ outcome: "rejected" });
+  expect(posts).toHaveLength(1);
+});
+
+it("allows ordinary moves without optional Graph folders and refuses unavailable archive", async () => {
+  const { adapter, state, posts, ids } = microsoft({ id: "next", parentFolderId: "work" });
+  for (const alias of ["archive", "recoverableitemsdeletions", ...optionalSystem]) {
+    state.overrides.set(alias, 404);
+    state.root = state.root.filter(f => f.id !== ids.get(alias));
+  }
+  const choices = await adapter.listFolders(graph, creds);
+  expect(choices.map(f => f.name)).toEqual(["Localized", "Work", "Team"]);
+  expect(await adapter.organize(graph, creds, archive)).toEqual({ outcome: "rejected" });
+  const move = { tool: "move_message" as const, messageId, folderId: handle(graph, "work") };
+  expect(await adapter.organize(graph, creds, move)).toEqual({ outcome: "ok", messageId: "box:next" });
+  expect(posts).toEqual([{ path: "/v1.0/me/messages/abc/move", body: { destinationId: "work" } }]);
+});
+
+it.each(["msgfolderroot", "inbox", "deleteditems", "junkemail", "drafts", "outbox", "sentitems"])(
+  "requires Graph folder %s", async alias => {
+    const { adapter, state, posts } = microsoft();
+    state.overrides.set(alias, 404);
+    await expect(adapter.listFolders(graph, creds)).rejects.toMatchObject({ code: "not_found" });
+    expect(await adapter.organize(graph, creds, archive)).toEqual({ outcome: "rejected" });
+    expect(posts).toEqual([]);
+  });
+
+it("fails closed on optional Graph lookup errors, malformed replies and duplicate IDs", async () => {
+  for (const result of [401, 403, 429, 500, {}, { id: "../bad" }, { id: "f1" }]) {
+    const { adapter, state, posts } = microsoft();
+    state.overrides.set("syncissues", result);
+    await expect(adapter.listFolders(graph, creds)).rejects.toThrow();
+    expect(await adapter.organize(graph, creds, archive)).toEqual({ outcome: "rejected" });
+    expect(posts).toEqual([]);
+  }
+});
+
+it("checks fresh Graph message identity, draft status and accepted source before every move", async () => {
+  const { adapter, state, posts, reads } = microsoft();
+  const valid = { id: "abc", parentFolderId: "nested", isDraft: false };
+  state.source = valid;
+  expect((await adapter.organize(graph, creds, archive)).outcome).toBe("ok");
+  const invalid = [{ ...valid, id: "other" }, { ...valid, isDraft: true }, { id: "abc", parentFolderId: "f1" },
+    ...["f2", "f3", "f9", "missing", "unsafe", "f0"].map(parentFolderId => ({ ...valid, parentFolderId }))];
+  for (const source of invalid) {
+    state.source = source;
+    expect(await adapter.organize(graph, creds, archive)).toEqual({ outcome: "rejected" });
+  }
+  expect(reads.filter(r => r.endsWith("/messages/abc"))).toHaveLength(invalid.length + 1);
   expect(posts).toHaveLength(1);
 });
