@@ -198,6 +198,7 @@ async function handleStart(deps: RouterDeps, provider: OAuthProvider, req: Incom
     { "WWW-Authenticate": 'Bearer error="insufficient_scope", scope="connect"' });
   const { userId } = grant;
   const body = await startBody(req);
+  if (body.consent?.access === "organize" && !grant.scopes.includes("organize")) return sendJson(res,403,{error:"insufficient_scope"});
   if (deps.reserveConnect && !await deps.reserveConnect(userId)) return sendJson(res,429,{error:"rate_limited"});
   const launchUrl = await deps.onboarding.start(userId, provider, body.tenant, body.consent);
   sendJson(res, 200, { launch_url: launchUrl, expires_in: 120 });

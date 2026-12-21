@@ -3,9 +3,11 @@
 export type Provider = "m365" | "gmail" | "imap";
 export type SendPolicy = "draft_only" | "confirm";
 
-export type WriteCapability = "draft" | "send";
+export type WriteCapability = "draft" | "send" | "organize";
 
 export interface Account {
+  organizeEnabled?: boolean;
+  consentRevision?: string;
   /** Verified grants only. Missing or empty denies all writes, independent of send policy. */
   grantedCapabilities?: readonly WriteCapability[];
   accountId: string;

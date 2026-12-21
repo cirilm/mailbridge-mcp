@@ -38,6 +38,7 @@ function hostname(value: string) {
 
 /** Supplied only by a trusted account lookup, never by tool arguments or a credential blob alone. */
 export interface ImapProvision {
+  organize?: boolean;
   username: string;
   host: string;
   smtpHost?: string;
@@ -58,12 +59,14 @@ export interface ImapOptions {
   deadlineMs?: number;
 }
 
-export function authorize(options: ImapOptions, a: Account, c: AdapterCredentials, write?: "draft" | "send") {
+export function authorize(options: ImapOptions, a: Account, c: AdapterCredentials, write?: "draft" | "send" | "organize") {
   if (a.provider !== "imap" || !a.userId || !a.accountId) throw new AdapterError("provider_error");
   const p = options.provision?.(a);
   if (!p || a.mailboxType !== "own") throw new AdapterError("not_implemented");
   if (a.status !== "ok") throw new AdapterError(a.status === "reauth_required" ? "auth_expired" : "provider_error");
-  if (write && (!a.grantedCapabilities?.includes("draft") || !a.grantedCapabilities.includes(write))) {
+  if (write === "organize") {
+    if (!p.organize || !a.organizeEnabled || !a.grantedCapabilities?.includes(write)) throw new AdapterError("insufficient_scope");
+  } else if (write && (!a.grantedCapabilities?.includes("draft") || !a.grantedCapabilities.includes(write))) {
     throw new AdapterError("insufficient_scope");
   }
   if (write === "send" && a.sendPolicy !== "confirm") throw new AdapterError("policy_blocked");

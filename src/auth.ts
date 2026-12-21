@@ -13,7 +13,7 @@ export const authFields = {
 };
 const schema = z.object(authFields);
 export type AuthEnv = z.infer<typeof schema> & { PUBLIC_URL: string };
-export const scopes = ["read","draft","send","connect"];
+export const scopes = ["read","draft","send","connect","organize","notify"];
 export type Grant = { userId: string; scopes: string[] };
 export type Authenticate = (token: string) => Promise<Grant | null | "forbidden">;
 
@@ -122,7 +122,9 @@ export function requiredScopes(body: any): string[] {
   if (body?.method !== "tools/call") return [];
   const args = body.params?.arguments;
   switch (body.params?.name) {
-    case "list_accounts": case "search_messages": case "get_message": case "get_attachment": return ["read"];
+    case "move_message": case "archive_message": case "modify_labels": return ["organize"];
+    case "enable_notifications": case "disable_notifications": case "list_notifications": return ["notify","read"];
+    case "list_folders": case "list_accounts": case "search_messages": case "get_message": case "get_attachment": return ["read"];
     case "send_draft": return ["send"];
     case "create_draft": return args?.reply_to_message_id !== undefined || args?.forward_message_id !== undefined ||
       (Array.isArray(args?.attachments) && args.attachments.some((a: any) => a?.source_message_id !== undefined))

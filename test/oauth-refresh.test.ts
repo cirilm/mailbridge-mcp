@@ -382,7 +382,7 @@ describe("races with reconnect (compare-and-swap)", () => {
     const tx = await pool.connect();
     await tx.query("BEGIN");
     await tx.query("SELECT user_id FROM users WHERE user_id = $1 FOR NO KEY UPDATE", ["user-1"]);
-    await tx.query("SELECT account_id, provider, mailbox_type, credentials FROM accounts WHERE user_id = $1 AND lower(address) = $2 FOR UPDATE", ["user-1", "alice@example.test"]);
+    await tx.query("SELECT account_id, provider, mailbox_type, credentials, granted_capabilities, organize_enabled, consent_revision FROM accounts WHERE user_id = $1 AND lower(address) = $2 FOR UPDATE", ["user-1", "alice@example.test"]);
 
     const pending = svc.credentialsFor("user-1", account());
     await new Promise((r) => setTimeout(r, 30));
@@ -630,6 +630,8 @@ function location_state(location: string): string {
 }
 
 it.each([
+  ["Mail.ReadWrite Mail.Send", ["organize"], ["organize"]],
+  ["Mail.Read", ["organize"], []],
   ["Mail.ReadWrite Mail.Send", ["draft"], ["draft"]],
   ["Mail.ReadWrite", ["draft", "send"], ["draft"]],
   ["Mail.Read", ["draft", "send"], []],

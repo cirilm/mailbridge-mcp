@@ -53,18 +53,36 @@ export function expectedIssuer(provider: OAuthProvider, tenant?: string): string
   return provider === "gmail" ? GOOGLE_ISSUER : `https://login.microsoftonline.com/${tenant ?? ""}/v2.0`;
 }
 
+const MODIFY = "https://www.googleapis.com/auth/gmail.modify";
+
+export function consentGrants(current: readonly WriteCapability[], access?: WriteCapability,
+  verified: readonly WriteCapability[] = ["draft","send","organize"]): WriteCapability[] {
+  if (!access) return [];
+  const wanted = new Set(current);
+  wanted.add(access);
+  if (access === "draft") wanted.delete("send");
+  if (access === "send") wanted.add("draft");
+  return verified.filter(g => wanted.has(g) && (g !== "send" || (wanted.has("draft") && verified.includes("draft"))));
+}
+
 const COMPOSE = "https://www.googleapis.com/auth/gmail.compose";
 
 // Google bundles sending into compose. The caller must intersect these with
 // explicit local consent even if a token includes previously approved scopes.
 export function verifiedWrites(provider: OAuthProvider, scopes: readonly string[]): WriteCapability[] {
-  if (provider === "gmail") return scopes.includes(COMPOSE) && scopes.includes(GMAIL_READONLY_SCOPE) ? ["draft", "send"] : [];
+  if (provider === "gmail") {
+    if (!scopes.includes(GMAIL_READONLY_SCOPE)) return [];
+    const grants: WriteCapability[] = scopes.includes(COMPOSE) ? ["draft", "send"] : [];
+    if (scopes.includes(MODIFY)) grants.push("organize");
+    return grants;
+  }
   const short = scopes.map((s) => s.replace(/^https:\/\/graph\.microsoft\.com\//i, "").toLowerCase());
   if (!short.includes("mail.readwrite")) return [];
-  return short.includes("mail.send") ? ["draft", "send"] : ["draft"];
+  return short.includes("mail.send") ? ["draft", "send", "organize"] : ["draft", "organize"];
 }
 
 export interface AuthorizeParams {
+  current?: readonly WriteCapability[];
   access?: WriteCapability;
   clientId: string;
   redirectUri: string;
@@ -83,13 +101,17 @@ export function buildAuthorizeUrl(provider: OAuthProvider, p: AuthorizeParams): 
   q.set("state", p.state);
   q.set("code_challenge", p.codeChallenge);
   q.set("code_challenge_method", "S256");
+  const wanted = consentGrants(p.current ?? [], p.access);
   if (provider === "gmail") {
-    q.set("scope", (p.access ? [...GOOGLE_SCOPES, COMPOSE] : GOOGLE_SCOPES).join(" "));
+    const scopes: string[] = [...GOOGLE_SCOPES];
+    if (wanted.includes("draft")) scopes.push(COMPOSE);
+    if (wanted.includes("organize")) scopes.push(MODIFY);
+    q.set("scope", scopes.join(" "));
     q.set("access_type", "offline");
     q.set("prompt", "consent select_account");
   } else {
     const scopes = p.access ? ["Mail.ReadWrite", "User.Read", "offline_access"] : [...M365_SCOPES];
-    if (p.access === "send") scopes.push("Mail.Send");
+    if (wanted.includes("send")) scopes.push("Mail.Send");
     q.set("scope", scopes.join(" "));
     q.set("response_mode", "query");
     q.set("prompt", p.access ? "consent" : "select_account");

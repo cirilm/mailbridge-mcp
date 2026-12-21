@@ -14,7 +14,9 @@ export function quotaSettings(env: AuthEnv) {
 }
 
 export type ReadTool = "list_accounts" | "search_messages" | "get_message" | "get_attachment";
-export type Operation = ReadTool | "create_draft" | "send_draft" | "connect" | "signup";
+export type OrganizeTool = "move_message" | "archive_message" | "modify_labels";
+export type NotificationTool = "enable_notifications" | "disable_notifications" | "list_notifications";
+export type Operation = OrganizeTool | NotificationTool | "list_folders" | ReadTool | "create_draft" | "send_draft" | "connect" | "signup";
 
 // A single conditional upsert also handles the first concurrent requests in a window.
 export async function reserve(db: pg.Pool | pg.PoolClient, owner: string, tool: Operation, limit: number, units = 1) {

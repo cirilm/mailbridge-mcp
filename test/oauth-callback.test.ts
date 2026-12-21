@@ -652,3 +652,34 @@ it("denies missing write grants and foreign consent starts", async () => {
   expect((await callback(srv, "gmail", await begin(srv, "gmail", { consent }))).status).toBe(400);
   expect(h.pg.accounts[0]!.granted_capabilities).toEqual([]);
 });
+
+it("requires explicit organize scope, policy and current consent revision", async () => {
+  const { h, srv } = await setup({deps:{organizeEnabled:true},handler:providerHandler({
+    [MS_TOKEN]:()=>jsonResponse({access_token:"test",refresh_token:"test",token_type:"Bearer",expires_in:3600,
+      scope:"User.Read Mail.ReadWrite Mail.Send"}),
+  })},{organize:true});
+  await callback(srv,"m365",await begin(srv,"m365"));
+  const row = h.pg.accounts[0]!;
+  const consent = {account_id:row.account_id,write_access:"organize"};
+  await expect(begin(srv,"m365",{consent})).rejects.toThrow("409");
+  row.organize_enabled = true;
+  row.consent_revision = TENANT;
+  row.granted_capabilities = ["draft","send"];
+  const b = await begin(srv,"m365",{consent});
+  expect(b.location.searchParams.get("scope")).toContain("Mail.Send");
+  expect((await callback(srv,"m365",b)).status).toBe(200);
+  expect(row.granted_capabilities).toEqual(["draft","send","organize"]);
+  const stale = await begin(srv,"m365",{consent});
+  row.consent_revision = GRAPH_ID;
+  row.granted_capabilities = [];
+  expect((await callback(srv,"m365",stale)).status).toBe(409);
+  expect(row.granted_capabilities).toEqual([]);
+});
+
+it("refuses organize without global opt-in or MCP scope", async () => {
+  const { h, srv } = await setup();
+  const consent = {account_id:"a",write_access:"organize"};
+  await expect(begin(srv,"gmail",{consent})).rejects.toThrow("403");
+  await expect(h.onboarding.start("user-1","gmail",undefined,{accountId:"a",access:"organize"}))
+    .rejects.toMatchObject({code:"not_configured"});
+});

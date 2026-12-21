@@ -9,7 +9,7 @@ async function main() {
   const flag = { type: "boolean" } as const;
   const { values: v } = parseArgs({ options: {
     user: string, address: string, host: string, username: string, override: flag, smtp: string,
-    drafts: string, sent: string, append: flag, draft: flag, send: flag, confirm: flag,
+    drafts: string, sent: string, append: flag, organize: flag, draft: flag, send: flag, confirm: flag,
   } });
   const { DATABASE_URL, MASTER_KEY, IMAP_ENABLED } = process.env;
   if (!DATABASE_URL || !MASTER_KEY || IMAP_ENABLED !== "true" || !v.user || !v.address || !v.host ||

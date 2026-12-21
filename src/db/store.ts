@@ -7,7 +7,7 @@ import { WriteStore } from "./writes.js";
 import type { Account, WriteCapability } from "../adapters/types.js";
 
 /** An account row found (and locked) while connecting a mailbox. */
-export interface ExistingAccount {
+export interface ExistingAccount extends Pick<Account, "grantedCapabilities" | "organizeEnabled" | "consentRevision"> {
   accountId: string;
   provider: string;
   mailboxType: string;
@@ -104,8 +104,8 @@ export class Store {
         await client.query("ROLLBACK");
         return { kind: "rejected" };
       }
-      const found = await client.query<{ account_id: string; provider: string; mailbox_type: string; credentials: string }>(
-        "SELECT account_id, provider, mailbox_type, credentials FROM accounts WHERE user_id = $1 AND lower(address) = $2 FOR UPDATE",
+      const found = await client.query<{ account_id: string; provider: string; mailbox_type: string; credentials: string; granted_capabilities: WriteCapability[]; organize_enabled: boolean; consent_revision: string }>(
+        "SELECT account_id, provider, mailbox_type, credentials, granted_capabilities, organize_enabled, consent_revision FROM accounts WHERE user_id = $1 AND lower(address) = $2 FOR UPDATE",
         [input.userId, input.address],
       );
       if (found.rows.length > 1 || found.rows[0]?.provider === "imap") {
@@ -119,6 +119,9 @@ export class Store {
             provider: row.provider,
             mailboxType: row.mailbox_type,
             credentials: row.credentials,
+            grantedCapabilities: row.granted_capabilities,
+            organizeEnabled: row.organize_enabled,
+            consentRevision: row.consent_revision,
           }
         : null;
 
@@ -192,8 +195,10 @@ export class Store {
 
 export function toAccount(row: Record<string, unknown>, enabled = false): Account {
   const account: Account = {
+    organizeEnabled: row.organize_enabled === true,
+    consentRevision: typeof row.consent_revision === "string" ? row.consent_revision : undefined,
     grantedCapabilities: Array.isArray(row.granted_capabilities)
-      ? row.granted_capabilities.filter((v): v is WriteCapability => v === "draft" || v === "send")
+      ? row.granted_capabilities.filter((v): v is WriteCapability => v === "draft" || v === "send" || v === "organize")
       : [],
     accountId: String(row.account_id),
     userId: String(row.user_id),

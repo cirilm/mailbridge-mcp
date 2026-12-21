@@ -41,12 +41,13 @@ export function pkceChallenge(verifier: string): string {
 
 export interface WriteConsent {
   accountId: string;
-  access: "draft" | "send";
+  access: "draft" | "send" | "organize";
+  revision?: string;
 }
 
 export function writeConsent(accountId: unknown, access: unknown): WriteConsent | undefined {
   if (typeof accountId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(accountId)) return;
-  if (access === "draft" || access === "send") return { accountId, access };
+  if (access === "draft" || access === "send" || access === "organize") return { accountId, access };
 }
 
 export interface TicketRecord {
@@ -74,6 +75,10 @@ function parseBase(value: unknown): TicketRecord | undefined {
     const c = v.consent as Record<string, unknown>;
     base.consent = writeConsent(c.accountId, c.access);
     if (!base.consent) return;
+    if (c.revision !== undefined) {
+      if (typeof c.revision !== "string" || !isGuid(c.revision)) return;
+      base.consent.revision = c.revision;
+    }
   }
   if (v.provider === "m365") {
     if (!isGuid(v.tenant)) return undefined;

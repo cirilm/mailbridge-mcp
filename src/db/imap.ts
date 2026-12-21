@@ -22,7 +22,7 @@ export function attachProvision(a: Account, p: Record<string, unknown> | null) {
       !p.verified_at || typeof p.username !== "string" || typeof p.host !== "string" ||
       (p.username_override !== true && p.username.toLowerCase() !== a.address)) return;
   verified.set(a, { user: a.userId, id: a.accountId, address: a.address, settings: Object.freeze({
-    username: p.username, host: p.host, appendSent: p.append_sent === true,
+    organize: p.organize_enabled === true, username: p.username, host: p.host, appendSent: p.append_sent === true,
     smtpHost: typeof p.smtp_host === "string" ? p.smtp_host : undefined,
     draftsFolder: typeof p.drafts_folder === "string" ? p.drafts_folder : undefined,
     sentFolder: typeof p.sent_folder === "string" ? p.sent_folder : undefined,

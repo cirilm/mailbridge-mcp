@@ -26,7 +26,7 @@ export function privatePostgres(through005 = false) {
       await pool.query("INSERT INTO schema_migrations(name) VALUES ($1)", [migration + ".sql"]);
     }
     if (!through005) {
-      for (const name of ["006_identities","007_quotas"])
+      for (const name of ["006_identities","007_quotas","008_mail"])
         await pool.query(readFileSync("src/db/migrations/"+name+".sql", "utf8"));
     }
   }, 30000);

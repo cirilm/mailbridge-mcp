@@ -84,6 +84,8 @@ export interface AccountRow {
   auth_type: string;
   credentials: string;
   granted_capabilities?: string[];
+  consent_revision?: string;
+  organize_enabled?: boolean;
   send_policy: string;
   is_default: boolean;
   status: string;
@@ -263,7 +265,7 @@ export class FakePg {
       return ok([{ user_id: user }]);
     }
 
-    if (sql.startsWith("SELECT account_id, provider, mailbox_type, credentials FROM accounts WHERE user_id = $1 AND lower(address) = $2 FOR UPDATE")) {
+    if (sql.startsWith("SELECT account_id, provider, mailbox_type, credentials, granted_capabilities, organize_enabled, consent_revision FROM accounts WHERE user_id = $1 AND lower(address) = $2 FOR UPDATE")) {
       const rows = this.accounts.filter((r) => r.user_id === p[0] && r.address.toLowerCase() === p[1]);
       const me = tx?.id;
       for (const r of rows) {
@@ -278,6 +280,9 @@ export class FakePg {
           account_id: r.account_id,
           provider: r.provider,
           mailbox_type: r.mailbox_type,
+          granted_capabilities: r.granted_capabilities,
+          consent_revision: r.consent_revision,
+          organize_enabled: r.organize_enabled,
           credentials: r.credentials,
         })),
       );
@@ -477,12 +482,12 @@ export function harness(over: { handler?: Handler; users?: string[]; deps?: Part
 }
 
 /** Real loopback HTTP server around the real router, so cookies, headers and status codes are exercised end to end. */
-export async function serve(h: Harness, users: Record<string, string> = { "bearer-user-1": "user-1" }, extra: { callbackDeadlineMs?: number } = {}) {
+export async function serve(h: Harness, users: Record<string, string> = { "bearer-user-1": "user-1" }, extra: { callbackDeadlineMs?: number; organize?: boolean } = {}) {
   const server: Server = createServer((req, res) => {
     void handleOAuthRequest(
       {
         onboarding: h.onboarding,
-        authenticate: async (b) => users[b] ? { userId: users[b]!, scopes: ["connect"] } : null,
+        authenticate: async (b) => users[b] ? { userId: users[b]!, scopes: extra.organize ? ["connect","organize"] : ["connect"] } : null,
         log: { warn: (fields, msg) => h.logs.push({ fields, msg }) },
         ...extra,
       },

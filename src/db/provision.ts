@@ -19,6 +19,7 @@ interface Request {
   drafts?: string;
   sent?: string;
   append?: boolean;
+  organize?: boolean;
   draft?: boolean;
   send?: boolean;
   confirm?: boolean;
@@ -44,6 +45,7 @@ export async function provisionImap(pool: pg.Pool, key: Buffer, input: Request, 
     status: "ok", mailboxType: "own", isDefault: false, sendPolicy: input.send ? "confirm" : "draft_only",
     grantedCapabilities: input.send ? ["draft", "send"] : input.draft ? ["draft"] : [],
   };
+  if (input.organize === true) account.grantedCapabilities = [...account.grantedCapabilities!, "organize"];
   const settings = { username, host: input.host.toLowerCase(), smtpHost: input.smtp?.toLowerCase() };
   const credentials = { ...settings, imapPassword: password };
   const adapter = new ImapAdapter({ ...transport, provision: () => settings });
@@ -59,13 +61,13 @@ export async function provisionImap(pool: pg.Pool, key: Buffer, input: Request, 
       FROM accounts WHERE user_id=$1`, [input.user, email])).rows[0];
     valid(counts.imap < 4 && counts.conflicts === 0);
     await c.query(`INSERT INTO accounts(user_id,account_id,address,label,provider,auth_type,credentials,
-      send_policy,granted_capabilities,is_default)
-      VALUES ($1,$2,$3,$3,'imap','app_password',$4,$5,$6,$7)`,
-      [input.user, account.accountId, email, encrypted, account.sendPolicy, account.grantedCapabilities, counts.total === 0]);
+      send_policy,granted_capabilities,is_default,organize_enabled)
+      VALUES ($1,$2,$3,$3,'imap','app_password',$4,$5,$6,$7,$8)`,
+      [input.user, account.accountId, email, encrypted, account.sendPolicy, account.grantedCapabilities, counts.total === 0, input.organize === true]);
     await c.query(`INSERT INTO imap_provisions(user_id,account_id,address,username,username_override,
-      host,smtp_host,drafts_folder,sent_folder,append_sent) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      host,smtp_host,drafts_folder,sent_folder,append_sent,organize_enabled) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
       [input.user, account.accountId, email, username, !!input.override, settings.host, settings.smtpHost,
-        input.drafts, input.sent, !!input.append]);
+        input.drafts, input.sent, !!input.append, input.organize === true]);
     await c.query("COMMIT");
     return account.accountId;
   } catch (error) {

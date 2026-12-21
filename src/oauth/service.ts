@@ -13,7 +13,7 @@ export interface OAuthServiceDeps {
   config: Pick<
     Config,
     "PUBLIC_URL" | "M365_CLIENT_ID" | "M365_CLIENT_SECRET" | "GOOGLE_CLIENT_ID" | "GOOGLE_CLIENT_SECRET"
-  >;
+  > & Partial<Pick<Config, "ORGANIZE_ENABLED">>;
   store: Pick<
     Store,
     | "grantForToken" | "identities"
@@ -62,6 +62,7 @@ export function createOAuthService(deps: OAuthServiceDeps): OAuthService {
   let onboarding: OAuthOnboarding | undefined;
   try {
     onboarding = new OAuthOnboarding({
+      organizeEnabled: deps.config.ORGANIZE_ENABLED === "true",
       origin: publicOrigin(deps.config.PUBLIC_URL),
       clients,
       sessions: new OAuthSessions(deps.redis),

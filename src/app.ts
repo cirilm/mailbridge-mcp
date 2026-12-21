@@ -69,7 +69,7 @@ export type AppConfig = Pick<
   | "S3_ACCESS_KEY"
   | "S3_SECRET_KEY"
   | "S3_FORCE_PATH_STYLE"
-> & AuthEnv & Partial<Pick<Config, "IMAP_ENABLED">>;
+> & AuthEnv & Partial<Pick<Config, "IMAP_ENABLED" | "ORGANIZE_ENABLED">>;
 
 export interface AppDeps {
   approvalChannel?: ApprovalChannel;

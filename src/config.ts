@@ -19,6 +19,16 @@ import { signupSettings } from "./signup.js";
 import { authFields, federation } from "./auth.js";
 const Env = z.object({
   ...authFields,
+  ORGANIZE_ENABLED: z.enum(["true","false"]).default("false"),
+  NOTIFICATIONS_ENABLED: z.enum(["true","false"]).default("false"),
+  NOTIFICATION_POLL_SECONDS: z.coerce.number().int().min(30).max(86400).default(300),
+  NOTIFICATION_BATCH: z.coerce.number().int().min(1).max(100).default(20),
+  GOOGLE_PUBSUB_ENABLED: z.enum(["true","false"]).default("false"),
+  GOOGLE_PUBSUB_TOPIC: z.string().optional(),
+  GOOGLE_PUBSUB_SUBSCRIPTION: z.string().optional(),
+  GOOGLE_PUBSUB_AUDIENCE: z.string().optional(),
+  GOOGLE_PUBSUB_SERVICE_ACCOUNT: z.string().optional(),
+  MICROSOFT_WEBHOOK_ENABLED: z.enum(["true","false"]).default("false"),
   IMAP_ENABLED: z.enum(["true", "false"]).default("false"),
   OCR_ENABLED: z.enum(["true", "false"]).default("false"),
   PUBLIC_URL: z.string().url(),
@@ -164,6 +174,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("\n");
     throw new ConfigError(`Invalid configuration:\n${issues}`);
+  }
+  const c = parsed.data;
+  const google = c.GOOGLE_PUBSUB_ENABLED === "true";
+  const graph = c.MICROSOFT_WEBHOOK_ENABLED === "true";
+  if (google || graph) {
+    const origin = new URL(c.PUBLIC_URL);
+    if (c.NOTIFICATIONS_ENABLED !== "true" || origin.protocol !== "https:" || origin.username || origin.password ||
+        origin.search || origin.hash || origin.pathname !== "/") throw new ConfigError("Push requires polling and an HTTPS origin");
+    if (graph && (!c.M365_CLIENT_ID?.trim() || !c.M365_CLIENT_SECRET?.trim())) throw new ConfigError("Missing Microsoft OAuth settings");
+    if (google && (!c.GOOGLE_CLIENT_ID?.trim() || !c.GOOGLE_CLIENT_SECRET?.trim() ||
+        !/^projects\/[a-z][a-z0-9-]+\/topics\/[a-zA-Z][\w.~-]+$/.test(c.GOOGLE_PUBSUB_TOPIC ?? "") ||
+        !/^projects\/[a-z][a-z0-9-]+\/subscriptions\/[a-zA-Z][\w.~-]+$/.test(c.GOOGLE_PUBSUB_SUBSCRIPTION ?? "") ||
+        !/^https:\/\/[^\s@?#]+$/.test(c.GOOGLE_PUBSUB_AUDIENCE ?? "") || !URL.canParse(c.GOOGLE_PUBSUB_AUDIENCE ?? "") ||
+        !/^[a-z0-9-]+@[a-z0-9.-]+\.gserviceaccount\.com$/.test(c.GOOGLE_PUBSUB_SERVICE_ACCOUNT ?? "")))
+      throw new ConfigError("Invalid Google Pub/Sub settings");
   }
   // Fail at start, not at the first attachment request.
   attachmentLinkSettings(parsed.data);

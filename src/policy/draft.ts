@@ -27,7 +27,7 @@ export function address(a: Address): void {
   if (a.name !== undefined) header(a.name, 128);
 }
 
-export function writable(a: Account, capability: WriteCapability): void {
+export function writable(a: Account, capability: Exclude<WriteCapability, "organize">): void {
   if ((a.provider === "imap" && !provision(a)) || a.mailboxType !== "own") throw new AdapterError("not_implemented");
   if (a.status !== "ok") throw new AdapterError("auth_expired");
   if (!a.grantedCapabilities?.includes("draft") || !a.grantedCapabilities.includes(capability)) {

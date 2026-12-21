@@ -51,7 +51,7 @@ async function lockOwner(c: Client, id: string, bound = false) {
   }
 }
 
-async function authorize(c: Client, a: Account, capability: WriteCapability, mail?: Mail) {
+async function authorize(c: Client, a: Account, capability: Exclude<WriteCapability, "organize">, mail?: Mail) {
   const imap = a.provider === "imap";
   const row = (await c.query(imap
     ? accountQuery(true) + " AND a.account_id=$2 FOR UPDATE OF a,p"

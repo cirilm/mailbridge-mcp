@@ -13,7 +13,7 @@ import { decryptCredentials, encryptCredentials } from "../crypto/credentials.js
 import type { ConnectPlan, ExistingAccount, Store } from "../db/store.js";
 import { postForm, type FetchFn } from "./http.js";
 import {
-  buildAuthorizeUrl,
+  buildAuthorizeUrl, consentGrants,
   expectedIssuer,
   fetchIdentity,
   hasRequiredScopes,
@@ -29,6 +29,7 @@ import { OAuthError, parseOAuthSecret, type OAuthClient, type OAuthFailure, type
 export const CALLBACK_DEADLINE_MS = 30_000;
 
 export interface OnboardingDeps {
+  organizeEnabled?: boolean;
   /** Validated public origin, e.g. `https://mail.example.com` (see `publicOrigin`). */
   origin: string;
   clients: Readonly<Partial<Record<OAuthProvider, OAuthClient>>>;
@@ -111,8 +112,11 @@ export class OAuthOnboarding {
     else if (tenant !== undefined) throw new OAuthError("invalid_request");
     const record = tenantId === undefined ? { userId, provider } : { userId, provider, tenant: tenantId };
     if (consent) {
+      if (consent.access === "organize" && !this.deps.organizeEnabled) throw new OAuthError("not_configured");
       const row = await this.deps.store.getAccount(userId, consent.accountId);
       if (!row || row.userId !== userId || row.provider !== provider || row.mailboxType !== "own") throw new OAuthError("conflict");
+      if (consent.access === "organize" && !row.organizeEnabled) throw new OAuthError("conflict");
+      consent = { ...consent, revision: row.consentRevision };
     }
     const ticket = await this.deps.sessions.createTicket({ ...record, consent });
     return launchUrl(this.deps.origin, provider, ticket);
@@ -128,6 +132,11 @@ export class OAuthOnboarding {
     if (record === null || record.provider !== provider) throw new OAuthError("state_invalid");
     if (client === undefined) throw new OAuthError("not_configured");
 
+    const consent = record.consent;
+    const row = consent && await this.deps.store.getAccount(record.userId, consent.accountId);
+    if (consent && (!row || row.userId !== record.userId || row.provider !== provider || row.mailboxType !== "own" ||
+        row.consentRevision !== consent.revision ||
+        (consent.access === "organize" && (!row.organizeEnabled || !this.deps.organizeEnabled)))) throw new OAuthError("conflict");
     const binding = randomValue();
     const codeVerifier = randomValue();
     const state = await this.deps.sessions.createState({
@@ -137,6 +146,7 @@ export class OAuthOnboarding {
     });
     const location = buildAuthorizeUrl(provider, {
       clientId: client.clientId,
+      current: row?.grantedCapabilities,
       access: record.consent?.access,
       redirectUri: callbackUrl(this.deps.origin, provider),
       state,
@@ -210,10 +220,11 @@ export class OAuthOnboarding {
         provider,
         address: identity.address,
         plan: (existing) => {
-          if (consent && existing?.accountId !== consent.accountId) return { kind: "reject" };
+          if (consent && (existing?.accountId !== consent.accountId || existing.consentRevision !== consent.revision ||
+              (consent.access === "organize" && (!this.deps.organizeEnabled || !existing.organizeEnabled)))) return { kind: "reject" };
           const plan = this.plan(provider, existing, secret);
           if (plan.kind === "reject") return plan;
-          return { ...plan, grantedCapabilities: consent ? grants.filter((g) => g === "draft" || consent.access === "send") : [] };
+          return { ...plan, grantedCapabilities: consentGrants(existing?.grantedCapabilities ?? [], consent?.access, grants) };
         },
       });
       if (outcome.kind === "rejected") return fail("conflict");
