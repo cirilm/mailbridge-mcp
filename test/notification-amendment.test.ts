@@ -274,6 +274,7 @@ describe("Graph baseline reference and remembered digests", () => {
     expect((await short.next()).cursor.x).toHaveLength(count);
   });
 
+  const ids = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => prefix + i);
   // Overflow must move the reference strictly beyond everything the baseline covered. The reference test is inclusive, so a
   // baseline message received exactly at the new reference would otherwise be reported when delta returns it after an update.
   describe("overflow reference lies strictly beyond the latest covered time", () => {
@@ -286,7 +287,7 @@ describe("Graph baseline reference and remembered digests", () => {
         return { status: 200, body: step.body() };
       });
     };
-    const ids = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => prefix + i);
+
 
     it.each([0, 1000])("513 baseline messages over two pages, the last at the final response time (credential delay %i ms)", async wait => {
       const t = mk({ wait });
@@ -385,7 +386,22 @@ describe("Graph baseline reference and remembered digests", () => {
     });
   });
 
-  it("prunes the remembered digests once the newest baseline message is outside the dedup horizon", async () => {
+  it("ignores extreme future times during overflow, cursor recovery and delta", async () => {
+    const t = mk();
+    const future = T0 + 365 * 86400_000;
+    reply(t.net, { value: ids("p", 500).map(id => t.msg(id, T0)), "@odata.nextLink": nextLink("s1") },
+      { value: [...ids("q", 13).map(id => t.msg(id, T0)), t.msg("bad", future)], "@odata.deltaLink": deltaLink("d1") });
+    const base = await t.next();
+    expect(base.cursor.b).toBe(T0 + 1);
+    for (const cursor of [base.cursor, { ...base.cursor, b: future }, { ...base.cursor, x: [idDigest("old")], e: future }]) {
+      reply(t.net, { value: [t.msg("bad", future), t.msg("new", T0 + 100)], "@odata.deltaLink": deltaLink("d2") });
+      const next = await t.next(cursor);
+      expect(next.page.messageIds).toEqual(["m1:new"]);
+      expect(next.cursor.e ?? T0).toBe(T0);
+    }
+  });
+
+  it("prunes digests outside the six-day report horizon, before seven-day database dedup expires", async () => {
     const t = mk();
     reply(t.net, { value: [t.msg("kept", T0 + 5)], "@odata.deltaLink": deltaLink("d1") });
     const base = await t.next();
@@ -400,6 +416,7 @@ describe("Graph baseline reference and remembered digests", () => {
     const past = await t.next(near.cursor);
     expect(past.cursor.x).toBeUndefined();
     expect(past.cursor.e).toBeUndefined();
+    expect(past.cursor.b).toBe(near.cursor.e! + 1);
     // Everything it covered is also older than the horizon, so it can no longer be reported.
     reply(t.net, { value: [t.msg("kept", T0 + 5)], "@odata.deltaLink": deltaLink("d4") });
     expect((await t.next(past.cursor)).page.messageIds).toEqual([]);

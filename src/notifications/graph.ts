@@ -4,7 +4,7 @@
  * Delta: the first sync walks a short recent window silently and keeps only the state URL. Every continuation URL is
  * validated (exact HTTPS Graph origin, this user's inbox delta path, one state token) before it is stored or followed,
  * and redirects are never followed. Only IDs of messages received at or after the baseline reference time (and not older
- * than the dedup horizon) are reported, because delta also returns changes to old messages.
+ * than the report horizon) are reported, because delta also returns changes to old messages.
  *
  * The reference time is read when the first baseline request starts (before any credential wait) and is then frozen: it
  * is persisted in the cursor through every baseline continuation and every later sync, and only a 410 (expired state)
@@ -18,7 +18,7 @@
  * The new reference lies strictly beyond (one millisecond past) the latest covered time, which is the maximum of every
  * covered receive time and response time seen so far, kept monotonic across pages and cursor continuations. The reference
  * test is inclusive, so a baseline message received exactly at that time, or ahead of this clock, must not be left at or
- * after the new reference.
+ * after the new reference. Ignore timestamps more than five minutes ahead on both paths and repair legacy outliers.
  *
  * Subscriptions: payloads are never trusted for mail data. A subscription asks for `created` only, without resource data.
  * Reauthorization and renewal are one PATCH of `expirationDateTime`. `POST .../reauthorize` is never used, because
@@ -37,6 +37,7 @@ import type { Stepper } from "./types.js";
 
 /** The one resource this engine subscribes to. Bindings and webhooks use exactly this string. */
 export const GRAPH_RESOURCE = "me/mailFolders('inbox')/messages";
+const MAX_CLOCK_SKEW_MS = 5 * 60_000;
 const DELTA = GRAPH_ORIGIN + "/v1.0/me/mailFolders/inbox/messages/delta";
 const bad = () => new AdapterError("provider_error");
 
@@ -86,6 +87,10 @@ export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefi
   let reference = cursor?.b;
   const seen = new Set(cursor?.x ?? []);
   let seenUntil = cursor?.e;
+  // Recover legacy cursors poisoned by an implausible timestamp without skipping a delta.
+  const start = ctx.now();
+  if (reference !== undefined && reference > start + MAX_CLOCK_SKEW_MS + 1) reference = start;
+  if (seenUntil !== undefined && seenUntil > start + MAX_CLOCK_SKEW_MS) seenUntil = start;
   const ids = new Set<string>();
   for (let request = 0; request < MAX_PAGE_REQUESTS; request++) {
     // Taken before the request (and before any credential wait): whatever the response holds was received no later than
@@ -119,7 +124,7 @@ export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefi
     if (mode === "base") {
       // Silent, but remember what the baseline already showed after the reference time.
       for (const i of parsed.items) {
-        if (Number.isFinite(i.received) && i.received >= reference!) {
+        if (i.received <= now + MAX_CLOCK_SKEW_MS && i.received >= reference!) {
           seen.add(idDigest(i.id));
           // Never moves back: not across pages, not across a continuation, not when the clock steps back, and never below a
           // receive time stamped ahead of this clock.
@@ -127,7 +132,7 @@ export async function graphFetch(ctx: GraphContext, cursor: GraphCursor | undefi
         }
       }
     } else {
-      fresh = parsed.items.filter(i => Number.isFinite(i.received) && i.received >= reference! &&
+      fresh = parsed.items.filter(i => i.received <= now + MAX_CLOCK_SKEW_MS && i.received >= reference! &&
         i.received >= now - MAX_NEW_AGE_MS && !seen.has(idDigest(i.id))).map(i => i.id);
     }
     if (ids.size > 0 && ids.size + fresh.length > MAX_PAGE_IDS) {

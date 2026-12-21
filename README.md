@@ -119,11 +119,17 @@ whose refresh token was rejected shows `status: "reauth_required"` and is reconn
 
 ### Write consent
 
-Apply all migrations through 007 before starting the server, including when Telegram is off. Connect the mailbox normally, then repeat the authenticated `POST /oauth/{provider}/start` with the existing `account_id` and `write_access` set to `"draft"` or `"send"` in the JSON body. Include the same tenant GUID for Microsoft. Complete the new browser consent with the same mailbox. A successful read-only reconnect clears both local write grants. Draft consent grants only `draft`, even after earlier send consent. Send consent grants both `draft` and `send`. The send policy survives reconnects. `list_accounts` shows that policy and mailbox status but omits grants.
+Apply all migrations through 008 before starting the server, including when Telegram is off. Connect the mailbox normally, then repeat the authenticated `POST /oauth/{provider}/start` with the existing `account_id` and `write_access` set to `"draft"`, `"send"` or `"organize"` in the JSON body. Include the same tenant GUID for Microsoft. Complete the new browser consent with the same mailbox. A successful read-only reconnect clears all local write grants. Draft consent removes send access. Organization consent is independent and survives other write consents only when the provider still verifies it. Send consent grants both `draft` and `send`. The send policy survives reconnects. `list_accounts` shows that policy and mailbox status but omits grants.
 
 Gmail adds `gmail.compose`, which also permits sending at Google. MailBridge grants local send access only when explicitly requested. Microsoft requests `Mail.ReadWrite` in place of `Mail.Read` and adds `Mail.Send` for sending. The callback verifies granted scopes and immutable mailbox identity. Refresh can only reduce write access. Missing scope evidence on refresh clears write grants.
 
 The operator controls `accounts.send_policy` separately. OAuth and MCP never switch it to `confirm`. A mailbox with draft consent can use `create_draft` while Telegram is off.
+
+### Organization and new mail (optional)
+
+Apply migration 008 even with both features off. Existing SQL tokens keep their scopes. Enable `ORGANIZE_ENABLED=true` to list folders with `read`. Changes require `organize`, mailbox policy and explicit consent. Gmail adds the broad `gmail.modify` scope and Microsoft uses `Mail.ReadWrite`. Changes run immediately without Telegram approval. Never repeat an uncertain change.
+
+Enable `NOTIFICATIONS_ENABLED=true` for inbox polling, then opt in per mailbox with `notify` and `read`. Push and generic private Telegram notices are separate options. See [operator setup, retention and recovery](docs/mail-foundation.md) and [tool arguments](docs/tools.md). P4 has synthetic coverage only.
 
 ### Telegram approvals (optional)
 
@@ -208,7 +214,7 @@ bucket: treat the bucket with the same care as the mailbox.
 | P1 | Write path: drafts, send with Telegram approval, audit, rate limits |
 | P2 | IMAP/SMTP adapter, OCR for scanned attachments |
 | P3 | [Federated MCP access, optional signup and quotas](docs/self-hosting.md) with synthetic verification |
-| P4 | New-mail notifications, folders/labels, move/archive |
+| P4 | [Opt-in notifications and organization](docs/mail-foundation.md) with synthetic verification |
 
 ## Contributing
 

@@ -2,7 +2,7 @@
 
 ## Operator setup
 
-Apply migration 005. Set `IMAP_ENABLED=true` on the server and in the operator process. This flag and
+Apply migrations through 008. Set `IMAP_ENABLED=true` on the server and in the operator process. This flag and
 `OCR_ENABLED` default to `false` and accept only literal `true` or `false`. Disabled, shared and
 unprovisioned IMAP accounts return `not_implemented`. There is no HTTP or MCP provisioning route.
 
@@ -19,6 +19,7 @@ The operator must verify mailbox ownership and both server names independently. 
 IMAP login over the secure transport before writing anything. It cannot verify sender identity or SMTP
 delivery. Both protocols use the same credentials. Only the encrypted account envelope holds the password.
 
+- Add `--organize` separately to permit [organization](mail-foundation.md). Move and archive require native MOVE, UIDPLUS and a verified destination UID. Polling only needs read access.
 - The username defaults to the normalized address. A different `--username` requires `--override` unless
   only case differs. The database records the override and verification time.
 - The default is read-only with empty grants and policy `draft_only`. Add `--draft` to create drafts.

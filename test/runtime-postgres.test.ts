@@ -1,4 +1,5 @@
 /** Real loopback MCP and webhook traffic, real grammY and Gmail codecs. Only synthetic provider responses. */
+import { generateKeyPair, SignJWT } from "jose";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { provisionImap } from "../src/db/provision.js";
@@ -68,7 +69,9 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
   }
   afterEach(stop);
 
-  async function runtime(enabled = true, imapTransport?: ImapOptions) {
+  async function runtime(enabled = true, imapTransport?: ImapOptions, flags: Record<string,string> = {}) {
+    const incrementWindow = vi.fn(async (_key: string) => 1);
+    const keys = flags.GOOGLE_PUBSUB_ENABLED ? await generateKeyPair("RS256") : undefined;
     const pool = database();
     const log = { warn: vi.fn(), error: vi.fn() };
     const mail = { raw: "", reads: 0, submissions: [] as unknown[], unknown: false };
@@ -77,14 +80,30 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
       edits: [] as unknown[], failEdit: false, calls: [] as string[],
     };
     const app = createRuntimeApp({
-      pool, imapTransport, redis: new FakeRedis(), masterKey: MASTER_KEY, log,
+      pool, imapTransport, redis: Object.assign(new FakeRedis(), { incrementWindow }),
+      googleJwks: keys && (async () => keys.publicKey), masterKey: MASTER_KEY, log,
       config: loadConfig({
         IMAP_ENABLED: String(!!imapTransport), PUBLIC_URL: "https://mail.example.test", MASTER_KEY: MASTER_KEY.toString("base64"),
         DATABASE_URL: "unused", REDIS_URL: "unused", TELEGRAM_APPROVALS_ENABLED: String(enabled),
-        TELEGRAM_BOT_TOKEN: token, TELEGRAM_WEBHOOK_SECRET: SECRET, TELEGRAM_BOT_USERNAME: "BridgeBot",
+        TELEGRAM_BOT_TOKEN: token, TELEGRAM_WEBHOOK_SECRET: SECRET, TELEGRAM_BOT_USERNAME: "BridgeBot", ...flags,
       }),
       async fetchImpl(url, init) {
         const path = new URL(url).pathname;
+        if (path === "/token") return Response.json({ token_type: "Bearer", access_token: "fresh", expires_in: 3600,
+          scope: "https://www.googleapis.com/auth/gmail.readonly" });
+        if (path.endsWith("/profile")) return Response.json({ historyId: "1" });
+        if (path.endsWith("/history")) return Response.json({ historyId: "2",
+          history: [{ messagesAdded: [{ message: { id: "inboxSecret" } }] }] });
+        if (path.endsWith("/labels")) {
+          mail.reads++;
+          return Response.json({ labels: [{ id: "INBOX", type: "system", name: "Inbox" },
+            { id: "Label_1", type: "user", name: "untrusted label" }] });
+        }
+        if (path.endsWith("/modify")) {
+          mail.submissions.push(JSON.parse(String(init.body)));
+          if (mail.unknown) throw new Error("lost reply");
+          return Response.json({ id: "msg" });
+        }
         if (path.endsWith("/drafts") && init.method === "POST") {
           mail.raw = JSON.parse(String(init.body)).message.raw;
           return Response.json({ id: draft.draft_id });
@@ -137,8 +156,159 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
       await res.text();
       return res.status;
     }
-    return { webhook, call, bot, mail, log, client };
+    cleanup.push(async () => { await app.stopNotifications?.(); });
+    return { webhook, call, bot, mail, log, client, base, app, incrementWindow, keys };
   }
+
+  const features = { ORGANIZE_ENABLED: "true", NOTIFICATIONS_ENABLED: "true" };
+  async function authorizeMail() {
+    await database().query(`TRUNCATE tool_quotas;
+      UPDATE mcp_tokens SET scopes='{read,notify,organize}';
+      UPDATE accounts SET granted_capabilities='{organize}', organize_enabled=true`);
+  }
+
+  it("omits optional tools, worker and inbound hints by default", async () => {
+    const { client, app, base } = await runtime(false);
+    expect((await client.listTools()).tools).toHaveLength(6);
+    expect(app.stopNotifications).toBeUndefined();
+    for (const path of ["/webhooks/google", "/webhooks/microsoft/" + "a".repeat(32)]) {
+      expect((await fetch(base + path, { method: "POST" })).status).toBe(404);
+    }
+  });
+
+  it("rechecks narrowed grants after refreshing and before recording a mutation", async () => {
+    await authorizeMail();
+    const expired = encryptCredentials(MASTER_KEY, "a", {
+      kind: "oauth2", provider: "gmail", subject: "synthetic", accessToken: "expired",
+      refreshToken: "synthetic", expiresAt: Date.now() - 1000,
+    });
+    await database().query("UPDATE accounts SET credentials=$1", [expired]);
+    const { call, mail } = await runtime(false, undefined, {
+      ORGANIZE_ENABLED: "true", GOOGLE_CLIENT_ID: "test", GOOGLE_CLIENT_SECRET: "test",
+    });
+    expect(await call("archive_message", { message_id: "a:msg" })).toMatchObject({ error: "policy_blocked" });
+    expect((await database().query("SELECT granted_capabilities FROM accounts")).rows[0].granted_capabilities).toEqual([]);
+    expect((await database().query("SELECT FROM organization_attempts")).rowCount).toBe(0);
+    expect(mail.reads).toBe(0);
+    expect(mail.submissions).toHaveLength(0);
+  });
+
+  it("keeps a pending guard when final auditing fails after a successful change", async () => {
+    await authorizeMail();
+    const { call, mail } = await runtime(false, undefined, { ORGANIZE_ENABLED: "true" });
+    const args = { message_id: "a:msg" };
+    await database().query("ALTER TABLE audit_log ADD CONSTRAINT refuse_finish CHECK (tool <> 'archive_message' OR result <> 'ok') NOT VALID");
+    try {
+      expect(await call("archive_message", args)).toEqual({ outcome: "unknown", retry: false });
+      expect((await database().query("SELECT outcome FROM organization_attempts")).rows).toEqual([{ outcome: "pending" }]);
+      expect(await call("archive_message", args)).toMatchObject({ error: "policy_blocked" });
+      expect(mail.submissions).toHaveLength(1);
+    } finally { await database().query("ALTER TABLE audit_log DROP CONSTRAINT refuse_finish"); }
+  });
+
+  it("uses each request's scopes and owner, and guards ambiguous dispatch across tools", async () => {
+    const { call, mail, client } = await runtime(false, undefined, features);
+    expect((await client.listTools()).tools).toHaveLength(13);
+    const msg = { message_id: "a:msg" };
+    await expect(call("archive_message", msg)).rejects.toThrow(/insufficient_scope/);
+    await expect(call("enable_notifications", { account_id: "a" })).rejects.toThrow(/insufficient_scope/);
+    await authorizeMail();
+    await database().query("INSERT INTO users(user_id,email) VALUES('v','v@example.test'); UPDATE mcp_tokens SET user_id='v'");
+    expect(await call("archive_message", msg)).toMatchObject({ error: "policy_blocked" });
+    expect(await call("enable_notifications", { account_id: "a" })).toMatchObject({ error: "policy_blocked" });
+    expect(mail.reads).toBe(0);
+    await database().query("UPDATE mcp_tokens SET user_id='u'");
+    const list = await call("list_folders", { account_id: "a" });
+    expect(list).toMatchObject({ untrusted: true, folders: [{ untrusted: true, writable: true }] });
+    const folder_id = list.folders[0].folder_id;
+    expect(await call("move_message", { ...msg, folder_id })).toMatchObject({ error: "policy_blocked" });
+    expect(await call("modify_labels", { ...msg, add: [folder_id] })).toMatchObject({ message_id: "a:msg" });
+    mail.unknown = true;
+    expect(await call("archive_message", msg)).toEqual({ outcome: "unknown", retry: false });
+    expect(await call("modify_labels", { ...msg, remove: [folder_id] })).toMatchObject({ error: "policy_blocked" });
+    expect(mail.submissions).toEqual([{ addLabelIds: ["Label_1"], removeLabelIds: [] }, { addLabelIds: [], removeLabelIds: ["INBOX"] }]);
+  });
+
+  it("fails closed on exhausted quota and missing audit storage before dispatch", async () => {
+    await authorizeMail();
+    const { call, mail } = await runtime(false, undefined, { ...features, QUOTA_PER_MINUTE: "1", PREAUTH_PER_MINUTE: "100" });
+    await call("list_folders", { account_id: "a" });
+    expect(await call("list_folders", { account_id: "a" })).toMatchObject({ error: "rate_limited" });
+    await database().query("ALTER TABLE audit_log ADD CONSTRAINT refuse_pending CHECK (result <> 'pending') NOT VALID");
+    try {
+      expect(await call("archive_message", { message_id: "a:msg" })).toMatchObject({ error: "internal_error" });
+      expect(mail.reads).toBe(1);
+      expect(mail.submissions).toHaveLength(0);
+      expect((await database().query("SELECT FROM organization_attempts")).rowCount).toBe(0);
+    } finally { await database().query("ALTER TABLE audit_log DROP CONSTRAINT refuse_pending"); }
+  });
+
+  it.each([false,true])("polls independently, consumes private generic alerts only on opt-in (bot %s)", async enabled => {
+    await authorizeMail();
+    const pool = database();
+    await pool.query("UPDATE users SET telegram_user_id=$1, telegram_chat=$1", [OWNER.tg]);
+    const { call, app, bot } = await runtime(enabled, undefined, features);
+    const args = { account_id: "a" };
+    expect(await call("enable_notifications", { ...args, telegram: true })).toMatchObject(enabled ? { telegram: true } : { error: "policy_blocked" });
+    if (!enabled) expect(await call("enable_notifications", args)).toEqual({ enabled: true, telegram: false });
+    await pool.query(`UPDATE notification_jobs SET cursor_value='{"v":1,"p":"gmail","h":"1"}',dirty=true,due=now()`);
+    await vi.waitFor(async () => {
+      expect((await pool.query("SELECT message_id FROM notification_events")).rows).toEqual([{ message_id: "a:inboxSecret" }]);
+      if (enabled) expect(bot.messages).toEqual([{ chat_id: OWNER.tg, text: "New mail available." }]);
+    }, { timeout: 9000, interval: 100 });
+    const page = await call("list_notifications", args);
+    expect(page).toMatchObject({ untrusted: true, events: [{ message_id: "a:inboxSecret" }] });
+    expect((await call("list_notifications", { ...args, after: page.events[0].event_id })).events).toEqual([]);
+    expect(await call("disable_notifications", args)).toEqual({ enabled: false });
+    expect((await pool.query("SELECT FROM notification_events")).rowCount).toBe(0);
+    expect((await pool.query("SELECT result FROM audit_log WHERE tool='notification_alert' ORDER BY result")).rows)
+      .toEqual(enabled ? [{ result: "ok" }, { result: "pending" }] : []);
+    await app.stopNotifications!();
+    await app.stopNotifications!();
+  }, 15000);
+
+  it("limits both private push routes, validates only pending Graph URLs and verifies Google signatures", async () => {
+    await authorizeMail();
+    const audience = "https://mail.example.test/webhooks/google";
+    const serviceAccount = "push@test.gserviceaccount.com";
+    const subscription = "projects/test/subscriptions/inbox";
+    const { base, app, keys, incrementWindow, log } = await runtime(false, undefined, {
+      ...features, MICROSOFT_WEBHOOK_ENABLED: "true", M365_CLIENT_ID: "test", M365_CLIENT_SECRET: "test",
+      GOOGLE_PUBSUB_ENABLED: "true", GOOGLE_CLIENT_ID: "test", GOOGLE_CLIENT_SECRET: "test",
+      GOOGLE_PUBSUB_TOPIC: "projects/test/topics/mail", GOOGLE_PUBSUB_AUDIENCE: audience,
+      GOOGLE_PUBSUB_SUBSCRIPTION: subscription, GOOGLE_PUBSUB_SERVICE_ACCOUNT: serviceAccount,
+    });
+    await app.stopNotifications!();
+    const nonce = randomBytes(32).toString("hex");
+    const graph = base + "/webhooks/microsoft/" + nonce + "?validationToken=check%2Bme";
+    const post = { method: "POST" };
+    expect((await fetch(graph, post)).status).toBe(404);
+    await database().query(`UPDATE accounts SET provider='m365';
+      INSERT INTO notification_jobs(user_id,account_id) VALUES('u','a');
+      INSERT INTO notification_push(user_id,account_id,provider,address_hash,tenant,resource,state_hash,validation_hash,expires_at)
+      VALUES('u','a','m365','hash',gen_random_uuid(),'resource',repeat('a',64),encode(sha256(convert_to('${nonce}','UTF8')),'hex'),now()+interval '1 minute')`);
+    const response = await fetch(graph, post);
+    expect(response.headers.get("content-type")).toContain("text/plain");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await response.text()).toBe("check+me");
+    expect((await fetch(graph + "&validationToken=other", post)).status).toBe(400);
+    expect((await fetch(graph)).status).toBe(405);
+    const google = base + "/webhooks/google";
+    expect((await fetch(google, post)).status).toBe(401);
+    expect((await fetch(google, { ...post, body: "x".repeat(262145) })).status).toBe(413);
+    const jwt = await new SignJWT({ email: serviceAccount, email_verified: true }).setProtectedHeader({ alg: "RS256" })
+      .setIssuer("accounts.google.com").setAudience(audience).setIssuedAt().setExpirationTime("5m").sign(keys!.privateKey);
+    const data = Buffer.from(JSON.stringify({ emailAddress: "owner@example.test" })).toString("base64");
+    expect((await fetch(google, { ...post, headers: { authorization: "Bearer " + jwt },
+      body: JSON.stringify({ subscription, message: { data } }) })).status).toBe(204);
+    incrementWindow.mockResolvedValueOnce(121);
+    expect((await fetch(google, post)).status).toBe(429);
+    incrementWindow.mockResolvedValueOnce(1).mockResolvedValueOnce(601);
+    expect((await fetch(graph, post)).status).toBe(429);
+    incrementWindow.mockRejectedValueOnce(new Error(nonce));
+    expect((await fetch(graph, post)).status).toBe(503);
+    expect(JSON.stringify(log.warn.mock.calls)).not.toContain(nonce);
+  });
 
   function fakeTransport() {
     let source = Buffer.alloc(0);

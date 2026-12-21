@@ -1,3 +1,10 @@
+import { OrganizationStore } from "./db/mail-access.js";
+import { NotificationStore } from "./db/notifications.js";
+import { GRAPH_WEBHOOK_PATH, storedTenant, type ServiceOptions } from "./notifications/index.js";
+import { organizationAdapterFor } from "./adapters/default-organize.js";
+import { GmailOrganizationAdapter } from "./adapters/gmail-organize.js";
+import { M365OrganizationAdapter } from "./adapters/m365-organize.js";
+import { ImapOrganizationAdapter } from "./adapters/imap-organize.js";
 import type { OcrService } from "./attachments/ocr.js";
 import { Api, type ApiClientOptions } from "grammy";
 import type pg from "pg";
@@ -11,19 +18,56 @@ interface RuntimeDeps extends Pick<AppDeps, "redis" | "masterKey" | "log" | "fet
   config: Config;
   pool: pg.Pool;
   ocr?: OcrService;
+  googleJwks?: ServiceOptions["googleJwks"];
   telegramFetch?: ApiClientOptions["fetch"];
 }
 
 /** One pool for credentials, write transactions, private bindings and Telegram delivery state. */
-export function createRuntimeApp({ pool, telegramFetch, ocr, ...rest }: RuntimeDeps): MailbridgeApp {
-  const deps = { ...rest, tools: { attachments: { ocr: rest.config.OCR_ENABLED === "true" ? ocr : undefined } } };
-  const store = new Store(pool, deps.config.IMAP_ENABLED === "true", quotaSettings(deps.config)?.tool);
-  const settings = telegramSettings(deps.config);
-  if (!settings) return createMailbridgeApp({ ...deps, store });
+export function createRuntimeApp({ pool, telegramFetch, googleJwks, ocr, ...rest }: RuntimeDeps): MailbridgeApp {
+  const { config, fetchImpl, imapTransport } = rest;
+  const imap = config.IMAP_ENABLED === "true";
+  const limit = quotaSettings(config)?.tool;
+  const store = new Store(pool, imap, limit);
+  const settings = telegramSettings(config);
+  const deps: AppDeps = { ...rest, store, tools: { attachments: { ocr: config.OCR_ENABLED === "true" ? ocr : undefined } } };
+  const api = settings && new Api(settings.token, { fetch: telegramFetch, sensitiveLogs: false, timeoutSeconds: 10 });
+  if (config.ORGANIZE_ENABLED === "true") {
+    deps.organization = {
+      store: new OrganizationStore(pool, { enabled: true, imap, limit }),
+      adapter: provider => {
+        if (provider === "imap" && imapTransport) return new ImapOrganizationAdapter(imapTransport);
+        if (provider === "gmail" && fetchImpl) return new GmailOrganizationAdapter({ fetchImpl });
+        if (provider === "m365" && fetchImpl) return new M365OrganizationAdapter({ fetchImpl });
+        return organizationAdapterFor(provider);
+      },
+    };
+  }
+  if (config.NOTIFICATIONS_ENABLED === "true") {
+    const google = config.GOOGLE_PUBSUB_ENABLED === "true";
+    const microsoft = config.MICROSOFT_WEBHOOK_ENABLED === "true";
+    deps.notifications = {
+      repository: new NotificationStore(pool, { enabled: true, imap, limit, google, microsoft,
+        batch: config.NOTIFICATION_BATCH, pollSeconds: config.NOTIFICATION_POLL_SECONDS }),
+      fetchImpl, imap: imapTransport, googleJwks,
+      google: google ? { topic: config.GOOGLE_PUBSUB_TOPIC!, subscription: config.GOOGLE_PUBSUB_SUBSCRIPTION!,
+        audience: config.GOOGLE_PUBSUB_AUDIENCE!, serviceAccount: config.GOOGLE_PUBSUB_SERVICE_ACCOUNT! } : undefined,
+      graph: microsoft ? { notificationBase: new URL(GRAPH_WEBHOOK_PATH, config.PUBLIC_URL).href,
+        tenants: storedTenant(store, rest.masterKey) } : undefined,
+      alert: api ? async ({ chat }, signal) => {
+        if (signal.aborted) return "error";
+        try {
+          // grammY declares the older abort-controller shim but accepts the native signal.
+          const sent = await api.sendMessage(chat, "New mail available.", {},
+            signal as unknown as Parameters<typeof api.sendMessage>[3]);
+          return sent.chat.type === "private" && String(sent.chat.id) === chat ? "ok" : "unknown";
+        } catch { return "unknown"; }
+      } : undefined,
+      onEvent: event => { if (event.outcome === "error") rest.log.warn({ ...event }, "notification operation failed"); },
+    };
+  }
+  if (!settings || !api) return createMailbridgeApp(deps);
 
-  // Resolve the cycle before the server can listen. Forward the complete observed callback unchanged.
   let sink: ApprovalDecisionSink;
-  const api = new Api(settings.token, { fetch: telegramFetch, sensitiveLogs: false, timeoutSeconds: 10 });
   const telegram = createTelegramApproval({
     pool,
     transport: botApiTransport(api),

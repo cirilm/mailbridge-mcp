@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import type pg from "pg";
+import { isDeepStrictEqual } from "node:util";
+import type { Account } from "../adapters/types.js";
 import type { Grant } from "../auth.js";
 import type { Change, ChangeResult } from "../adapters/organization.js";
 import { AdapterError } from "../adapters/errors.js";
@@ -59,23 +61,61 @@ export async function charge(c: Client, o: Owner, tool: Operation, options: Acce
 export class OrganizationStore {
   constructor(private pool: pg.Pool, private options: Access) {}
 
-  // Commit before dispatch. A crash at any subsequent point leaves the message guarded.
-  begin(grant: Grant, accountId: string, change: Change) {
-    const o = { userId:grant.userId, accountId };
-    return transaction(this.pool, async c => {
-      requireAccess(grant.scopes.includes("organize") && change.messageId);
-      const { account } = await active(c,o,this.options);
-      requireAccess(account.organizeEnabled && account.grantedCapabilities?.includes("organize") &&
-        (account.provider !== "imap" || provision(account)?.organize) &&
-        (change.tool !== "modify_labels" || account.provider === "gmail"));
-      await charge(c,o,change.tool,this.options);
-      const fingerprint = createHash("sha256").update(change.messageId).digest("hex");
-      const row = (await c.query(`INSERT INTO organization_attempts(user_id,account_id,fingerprint,tool)
-        VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING attempt`, [...keys(o),fingerprint,change.tool])).rows[0];
-      requireAccess(row);
-      await audit(c,o,change.tool,"pending");
-      return { account, attempt: row.attempt as string };
+  private async check(c: Client, grant: Grant, accountId: string, tool: Change["tool"] | "list_folders") {
+    const read = tool === "list_folders";
+    requireAccess(grant.scopes.includes(read ? "read" : "organize"));
+    const { account } = await active(c,{ userId: grant.userId, accountId },this.options);
+    if (!read) requireAccess(account.organizeEnabled && account.grantedCapabilities?.includes("organize") &&
+      (account.provider !== "imap" || provision(account)?.organize) &&
+      (tool !== "modify_labels" || account.provider === "gmail") &&
+      (tool !== "move_message" || account.provider !== "gmail"));
+    return account;
+  }
+
+  // Reserve before credential I/O. Only the returned closure can spend this reservation, once.
+  async prepare(grant: Grant, accountId: string, tool: Change["tool"] | "list_folders") {
+    const o = { userId: grant.userId, accountId };
+    const target = await transaction(this.pool, async c => {
+      const account = await this.check(c,grant,accountId,tool);
+      await charge(c,o,tool,this.options);
+      if (tool === "list_folders") await audit(c,o,tool,"authorized");
+      return account;
     });
+    let used = false;
+    const recheck = async (c: Client) => {
+      requireAccess(!used);
+      used = true;
+      const account = await this.check(c,grant,accountId,tool);
+      requireAccess(account.userId === target.userId && account.accountId === target.accountId &&
+        account.address === target.address && account.provider === target.provider &&
+        isDeepStrictEqual(provision(account), provision(target)));
+      return account;
+    };
+    return {
+      target,
+      folders: () => transaction(this.pool, async c => {
+        requireAccess(tool === "list_folders");
+        return recheck(c);
+      }),
+      begin: (change: Change) => transaction(this.pool, async c => {
+        requireAccess(change.tool === tool && change.messageId);
+        const account = await recheck(c);
+        return this.guard(c,o,change,account);
+      }),
+    };
+  }
+
+  async begin(grant: Grant, accountId: string, change: Change) {
+    return (await this.prepare(grant, accountId, change.tool)).begin(change);
+  }
+
+  private async guard(c: Client, o: Owner, change: Change, account: Account) {
+    const fingerprint = createHash("sha256").update(change.messageId).digest("hex");
+    const row = (await c.query(`INSERT INTO organization_attempts(user_id,account_id,fingerprint,tool)
+      VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING attempt`, [...keys(o),fingerprint,change.tool])).rows[0];
+    requireAccess(row);
+    await audit(c,o,change.tool,"pending");
+    return { account, attempt: row.attempt as string };
   }
 
   finish(o: Owner, attempt: string, result: ChangeResult) {

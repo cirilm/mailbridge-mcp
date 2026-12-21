@@ -10,6 +10,12 @@
  *
  * Nothing is logged except fixed messages and counters: no error objects, URLs, tokens or mail content.
  */
+import { registerNotifications, registerOrganization } from "./tools/mail.js";
+import type { OrganizationStore } from "./db/mail-access.js";
+import type { NotificationStore } from "./db/notifications.js";
+import type { organizationAdapterFor } from "./adapters/default-organize.js";
+import { createNotificationService, type ServiceOptions } from "./notifications/index.js";
+import { routeHint } from "./notifications/routes.js";
 import { quotaSettings } from "./db/quotas.js";
 import { signupHandler } from "./signup.js";
 import { authentication, requiredScopes, scopes, type AuthEnv } from "./auth.js";
@@ -69,9 +75,11 @@ export type AppConfig = Pick<
   | "S3_ACCESS_KEY"
   | "S3_SECRET_KEY"
   | "S3_FORCE_PATH_STYLE"
-> & AuthEnv & Partial<Pick<Config, "IMAP_ENABLED" | "ORGANIZE_ENABLED" | "NOTIFICATIONS_ENABLED">>;
+> & AuthEnv & Partial<Pick<Config, "IMAP_ENABLED" | "ORGANIZE_ENABLED" | "NOTIFICATIONS_ENABLED" | "GOOGLE_PUBSUB_ENABLED" | "MICROSOFT_WEBHOOK_ENABLED">>;
 
 export interface AppDeps {
+  organization?: { store: OrganizationStore; adapter: typeof organizationAdapterFor };
+  notifications?: Omit<ServiceOptions, "credentials" | "repository"> & { repository: NotificationStore };
   approvalChannel?: ApprovalChannel;
   telegramWebhook?: TelegramApproval["webhook"];
   config: AppConfig;
@@ -92,6 +100,7 @@ export interface AppDeps {
 }
 
 export interface MailbridgeApp {
+  stopNotifications?(): Promise<void>;
   decisionSink?: ApprovalDecisionSink;
   /** Not listening yet: call `listen`. */
   server: Server;
@@ -177,6 +186,13 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
   });
 
+  const notifications = deps.config.NOTIFICATIONS_ENABLED === "true" && deps.notifications
+    ? createNotificationService({
+        ...deps.notifications, credentials: oauth.credentials,
+        google: deps.config.GOOGLE_PUBSUB_ENABLED === "true" ? deps.notifications.google : undefined,
+        graph: deps.config.MICROSOFT_WEBHOOK_ENABLED === "true" ? deps.notifications.graph : undefined,
+      }) : undefined;
+
   function contextFor(userId: string): ToolContext {
     return {
       userId,
@@ -209,7 +225,14 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
       return;
     }
     const { userId } = grant;
-    const server = createMailbridgeServer(contextFor(userId), toolDeps);
+    const ctx = contextFor(userId);
+    const server = createMailbridgeServer(ctx, toolDeps);
+    if (deps.config.ORGANIZE_ENABLED === "true" && deps.organization) {
+      registerOrganization(server, grant, ctx, deps.organization.store, deps.organization.adapter);
+    }
+    if (notifications && deps.notifications) {
+      registerNotifications(server, grant, deps.notifications.repository, !!deps.notifications.alert);
+    }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined }); // stateless
     res.on("close", () => {
       void transport.close();
@@ -223,6 +246,7 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     dispatch(req,res).catch(() => { if (!res.headersSent) res.writeHead(503).end(); });
   });
   async function dispatch(req:IncomingMessage,res:ServerResponse) {
+    if (notifications && routeHint(req, res, notifications, deps.redis, caps?.ip ?? 120)) return;
     let url: URL;
     try {
       url = new URL(req.url ?? "/", deps.config.PUBLIC_URL);
@@ -282,13 +306,19 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     res.writeHead(404).end();
   }
 
-  if (caps) server.once("listening", () => {
+  let stopping: Promise<void> | undefined;
+  const stopNotifications = notifications && (() => stopping ??= notifications.engine.stop());
+  if (notifications) {
+    server.once("listening", () => { if (!stopping) notifications.engine.start(); });
+    server.once("close", () => { void stopNotifications!(); });
+  }
+  if (caps || notifications || deps.organization) server.once("listening", () => {
     const prune = () => deps.store.pruneQuotas().catch(() => deps.log.warn({},"quota cleanup failed"));
     void prune();
     const timer = setInterval(prune,3600_000).unref();
     server.once("close", () => clearInterval(timer));
   });
-  if (!deps.approvalChannel) return { server, attachmentLinks: link !== undefined };
+  if (!deps.approvalChannel) return { server, stopNotifications, attachmentLinks: link !== undefined };
   const decisionSink = new ApprovalService(deps.store.writes, deps.approvalChannel, adapterFor, contextFor);
   let busy = false;
   const recover = async () => {
@@ -307,5 +337,5 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     const timer = setInterval(recover, 60_000).unref();
     server.once("close", () => clearInterval(timer));
   });
-  return { server, decisionSink, attachmentLinks: link !== undefined };
+  return { server, stopNotifications, decisionSink, attachmentLinks: link !== undefined };
 }

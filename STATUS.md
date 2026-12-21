@@ -11,6 +11,8 @@ Gmail and Graph writes and Telegram approvals have synthetic provider coverage o
 
 ## What works in the code
 
+- [Organization and notifications](docs/mail-foundation.md) add seven optional tools after migration 008. Both groups default off. Loopback and disposable PostgreSQL tests use synthetic mail and injected transports. No live P4 verification has been performed. Provider consent, moves, watches, subscriptions, proxy enforcement and Telegram alerts still need isolated live checks.
+
 - [Public mode](docs/self-hosting.md) supports scoped federated access, optional OIDC signup and durable quotas. Private SQL tokens support partial grants. Existing users remain unlinked. Verification used a synthetic issuer, JWKS and Valkey doubles with disposable PostgreSQL. Live federation, key rotation, proxy limits and the Valkey counter script remain unverified.
 
 - The [HTTP application](src/app.ts) exposes `/healthz`, a stateless `/mcp` endpoint with bearer-token
@@ -32,7 +34,7 @@ Gmail and Graph writes and Telegram approvals have synthetic provider coverage o
   environment; invalid or incomplete settings stop the start.
 - The [store](src/db/store.ts) supports user-scoped account and credential lookups and audit writes.
   [Credential encryption](src/crypto/credentials.ts) binds each encrypted record to its account.
-- The [tool registry](src/tools/index.ts) defines six tools. `list_accounts` needs no provider.
+- The [tool registry](src/tools/index.ts) defines six default tools. `list_accounts` needs no provider.
   `search_messages` and `get_message` ([read tools](src/tools/read.ts)) read through the
   [shared read contract](src/adapters/read.ts). [`get_attachment`](src/tools/attachment.ts) returns bounded text,
   base64, or (when enabled) a presigned link. [Write tools](docs/tools.md#writing-mail) require separate mailbox consent.
@@ -56,8 +58,8 @@ Gmail and Graph writes and Telegram approvals have synthetic provider coverage o
   deadline.
 - Read errors are fixed codes with fixed messages (HTTP 403 is `provider_error`, 401 is `auth_expired`). Reads are
   scoped to the current user's accounts, are audited, and are withheld when the audit write fails.
-- [Write consent](README.md#write-consent) is per mailbox. A read-only reconnect clears both write grants and
-  leaves the send policy in place. Refresh can narrow grants. Sending requires both grants and `confirm`.
+- [Write consent](README.md#write-consent) is per mailbox. A read-only reconnect clears all write grants and
+  leaves the send policy in place. Refresh can narrow grants. Sending requires draft and send grants and `confirm`.
 - [Telegram approvals](docs/telegram.md#operator-setup) default to off. Operators register the webhook manually
   and issue a single-use binding code from a private terminal. Only the bound owner's exact private message can
   authorize the unchanged draft. The [write store](src/db/writes.ts) records one submission claim. Recovery
@@ -109,7 +111,7 @@ then verify reconnect and revocation with both providers.
 ### Local approval integration
 
 [Loopback tests](test/runtime-postgres.test.ts) drive a real MCP client and authenticated webhook through the
-runtime on disposable PostgreSQL through migration 007. Gmail, IMAP, SMTP and Telegram responses are simulated.
+runtime on disposable PostgreSQL through migration 008. Gmail, IMAP, SMTP and Telegram responses are simulated.
 Checks cover private binding, a wrong message, concurrent approval and rejection, unchanged and changed drafts,
 expiry, uncertain submission and a failed final edit recovered after restart. Live bot registration, write consent
 and actual mail submission remain unverified.
@@ -148,9 +150,7 @@ PostgreSQL 17.4, Valkey 8.1.3 and SeaweedFS 4.58. Only the external mail and ide
 ### Automated checks
 
 The P2 integration passed local typecheck, build and the disposable PostgreSQL suite. The tests cover
-a lost SMTP acknowledgement after submission and durable replay prevention. Eleven native OCR tests
-were skipped. Live TLS, provider-specific folder behavior, SMTP delivery, real Poppler rendering and
-Tesseract recognition remain unverified.
+a lost SMTP acknowledgement after submission and durable replay prevention. The Mac skips eleven native OCR tests. All eleven passed separately on a Linux development host with Tesseract 5.3.0 and Poppler 22.12.0 after the synthetic fixture correction. Live TLS, provider-specific folder behavior and SMTP delivery remain unverified.
 
 The P1 runtime integration passed typecheck, build and 1,148 tests in 29 files locally, including the
 [private PostgreSQL suites](docs/telegram.md#tests). A separate disposable-database check in a private

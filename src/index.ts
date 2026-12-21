@@ -47,6 +47,22 @@ async function main() {
     console.error("mailbridge-mcp failed to start: the HTTP server could not listen on PORT");
     process.exit(1);
   });
+  if (app.stopNotifications) {
+    const shutdown = async () => {
+      const closed = new Promise<void>(resolve => app.server.close(() => resolve()));
+      await Promise.all([closed, app.stopNotifications!()]);
+      await pool.end();
+      redis.disconnect();
+    };
+    let closing = false;
+    const stop = () => {
+      if (closing) return;
+      closing = true;
+      void shutdown().catch(() => { log.error("shutdown failed"); process.exit(1); });
+    };
+    process.on("SIGTERM", stop);
+    process.on("SIGINT", stop);
+  }
   app.server.listen(config.PORT, () =>
     log.info({ port: config.PORT, attachmentLinks: app.attachmentLinks }, "mailbridge-mcp listening"),
   );
