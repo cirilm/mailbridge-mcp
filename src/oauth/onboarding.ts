@@ -20,8 +20,9 @@ import {
   parseTokenResponse,
   tokenEndpoint,
   validateTenant,
+  verifiedWrites,
 } from "./providers.js";
-import { OAuthSessions, pkceChallenge, randomValue, sameHash, sha256Hex } from "./sessions.js";
+import { OAuthSessions, pkceChallenge, randomValue, sameHash, sha256Hex, type WriteConsent } from "./sessions.js";
 import { OAuthError, parseOAuthSecret, type OAuthClient, type OAuthFailure, type OAuthProvider, type OAuthSecret } from "./types.js";
 
 /** Whole callback (code exchange plus identity lookups). */
@@ -32,7 +33,7 @@ export interface OnboardingDeps {
   origin: string;
   clients: Readonly<Partial<Record<OAuthProvider, OAuthClient>>>;
   sessions: OAuthSessions;
-  store: Pick<Store, "connectOAuthAccount">;
+  store: Pick<Store, "connectOAuthAccount" | "getAccount">;
   masterKey: Buffer;
   fetchImpl?: FetchFn;
   now?: () => number;
@@ -103,13 +104,17 @@ export class OAuthOnboarding {
    * Called after bearer authentication. `tenant` is required for Microsoft 365 and must be a tenant
    * GUID; it is refused for Gmail. Returns the one-time launch URL.
    */
-  async start(userId: string, provider: OAuthProvider, tenant?: unknown): Promise<string> {
+  async start(userId: string, provider: OAuthProvider, tenant?: unknown, consent?: WriteConsent): Promise<string> {
     if (!this.isConfigured(provider)) throw new OAuthError("not_configured");
     let tenantId: string | undefined;
     if (provider === "m365") tenantId = validateTenant(tenant);
     else if (tenant !== undefined) throw new OAuthError("invalid_request");
     const record = tenantId === undefined ? { userId, provider } : { userId, provider, tenant: tenantId };
-    const ticket = await this.deps.sessions.createTicket(record);
+    if (consent) {
+      const row = await this.deps.store.getAccount(userId, consent.accountId);
+      if (!row || row.userId !== userId || row.provider !== provider || row.mailboxType !== "own") throw new OAuthError("conflict");
+    }
+    const ticket = await this.deps.sessions.createTicket({ ...record, consent });
     return launchUrl(this.deps.origin, provider, ticket);
   }
 
@@ -132,6 +137,7 @@ export class OAuthOnboarding {
     });
     const location = buildAuthorizeUrl(provider, {
       clientId: client.clientId,
+      access: record.consent?.access,
       redirectUri: callbackUrl(this.deps.origin, provider),
       state,
       codeChallenge: pkceChallenge(codeVerifier),
@@ -183,6 +189,9 @@ export class OAuthOnboarding {
       const tokens = parseTokenResponse(exchange.json, this.now());
       if (tokens.refreshToken === undefined || !hasRequiredScopes(provider, tokens.scopes)) return fail("denied");
 
+      const grants = verifiedWrites(provider, tokens.scopes);
+      const consent = record.consent;
+      if (consent && !grants.includes(consent.access)) return fail("denied");
       const identity = await fetchIdentity(provider, tokens.accessToken, record.tenant, http);
       const base = {
         kind: "oauth2" as const,
@@ -200,7 +209,12 @@ export class OAuthOnboarding {
         userId: record.userId,
         provider,
         address: identity.address,
-        plan: (existing) => this.plan(provider, existing, secret),
+        plan: (existing) => {
+          if (consent && existing?.accountId !== consent.accountId) return { kind: "reject" };
+          const plan = this.plan(provider, existing, secret);
+          if (plan.kind === "reject") return plan;
+          return { ...plan, grantedCapabilities: consent ? grants.filter((g) => g === "draft" || consent.access === "send") : [] };
+        },
       });
       if (outcome.kind === "rejected") return fail("conflict");
       return { ok: true, created: outcome.created };

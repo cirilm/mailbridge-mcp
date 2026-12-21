@@ -39,7 +39,18 @@ export function pkceChallenge(verifier: string): string {
   return createHash("sha256").update(verifier, "ascii").digest("base64url");
 }
 
+export interface WriteConsent {
+  accountId: string;
+  access: "draft" | "send";
+}
+
+export function writeConsent(accountId: unknown, access: unknown): WriteConsent | undefined {
+  if (typeof accountId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(accountId)) return;
+  if (access === "draft" || access === "send") return { accountId, access };
+}
+
 export interface TicketRecord {
+  consent?: WriteConsent;
   userId: string;
   provider: OAuthProvider;
   /** Microsoft tenant GUID; absent for Gmail. */
@@ -58,6 +69,12 @@ function parseBase(value: unknown): TicketRecord | undefined {
   if (typeof v.userId !== "string" || v.userId === "" || v.userId.length > 256) return undefined;
   if (!isOAuthProvider(v.provider)) return undefined;
   const base: TicketRecord = { userId: v.userId, provider: v.provider };
+  if (v.consent !== undefined) {
+    if (!v.consent || typeof v.consent !== "object") return;
+    const c = v.consent as Record<string, unknown>;
+    base.consent = writeConsent(c.accountId, c.access);
+    if (!base.consent) return;
+  }
   if (v.provider === "m365") {
     if (!isGuid(v.tenant)) return undefined;
     base.tenant = v.tenant;

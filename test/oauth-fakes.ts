@@ -325,11 +325,12 @@ export class FakePg {
       return ok([], 1);
     }
 
-    if (sql === "UPDATE accounts SET credentials = $4 WHERE user_id = $1 AND account_id = $2 AND credentials = $3") {
+    if (sql.startsWith("UPDATE accounts SET credentials = $4, granted_capabilities = ARRAY(")) {
       await waitRow(p[1]);
       const a = this.accounts.find((r) => r.user_id === p[0] && r.account_id === p[1] && r.credentials === p[2]);
       if (!a) return ok([], 0);
       a.credentials = String(p[3]);
+      a.granted_capabilities = a.granted_capabilities?.filter((g) => (p[4] as string[]).includes(g)) ?? [];
       return ok([], 1);
     }
 
@@ -524,12 +525,12 @@ export interface Begun {
 export async function begin(
   srv: Server_,
   provider: OAuthProvider,
-  opts: { bearer?: string; tenant?: string } = {},
+  opts: { bearer?: string; tenant?: string; consent?: {account_id: string; write_access: string} } = {},
 ): Promise<Begun> {
   const start = await srv.call(`/oauth/${provider}/start`, {
     method: "POST",
     headers: { authorization: `Bearer ${opts.bearer ?? "bearer-user-1"}`, "content-type": "application/json" },
-    body: provider === "m365" ? JSON.stringify({ tenant: opts.tenant ?? TENANT }) : undefined,
+    body: provider === "m365" ? JSON.stringify({ tenant: opts.tenant ?? TENANT, ...opts.consent }) : JSON.stringify(opts.consent),
   });
   if (start.status !== 200) throw new Error(`start failed: ${start.status}`);
   const launchUrl = ((await start.json()) as { launch_url: string }).launch_url;

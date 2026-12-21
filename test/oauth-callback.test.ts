@@ -619,3 +619,35 @@ it("sets no cookie other than the binding cookie", async () => {
   expect(res.headers.getSetCookie()).toHaveLength(1);
   expect(cookieValue(res, b.cookieName)).toBe("");
 });
+
+it.each(["gmail", "m365"] as const)("limits %s write consent to the requested existing mailbox and access", async (provider) => {
+  const scope = provider === "gmail"
+    ? "openid https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.compose"
+    : "User.Read Mail.ReadWrite Mail.Send";
+  const { h, srv } = await setup({ handler: providerHandler({
+    [provider === "gmail" ? GOOGLE_TOKEN : MS_TOKEN]: () => jsonResponse({
+      access_token: "synthetic", refresh_token: "synthetic", token_type: "Bearer", expires_in: 3600, scope,
+    }),
+  }) });
+  expect((await callback(srv, provider, await begin(srv, provider))).status).toBe(200);
+  const row = h.pg.accounts[0]!;
+  expect(row.granted_capabilities).toEqual([]);
+  for (const write_access of ["draft", "send"]) {
+    const b = await begin(srv, provider, { consent: { account_id: row.account_id, write_access } });
+    expect(b.location.searchParams.get("scope")).toContain(provider === "gmail" ? "gmail.compose" : "Mail.ReadWrite");
+    expect((await callback(srv, provider, b)).status).toBe(200);
+    expect(row.granted_capabilities).toEqual(write_access === "draft" ? ["draft"] : ["draft", "send"]);
+    expect(row.send_policy).toBe("draft_only");
+  }
+  expect((await callback(srv, provider, await begin(srv, provider))).status).toBe(200);
+  expect(row.granted_capabilities).toEqual([]);
+});
+
+it("denies missing write grants and foreign consent starts", async () => {
+  const { h, srv } = await setup();
+  await callback(srv, "gmail", await begin(srv, "gmail"));
+  const consent = { account_id: h.pg.accounts[0]!.account_id, write_access: "send" };
+  await expect(begin(srv, "gmail", { consent, bearer: "bearer-user-2" })).rejects.toThrow("409");
+  expect((await callback(srv, "gmail", await begin(srv, "gmail", { consent }))).status).toBe(400);
+  expect(h.pg.accounts[0]!.granted_capabilities).toEqual([]);
+});

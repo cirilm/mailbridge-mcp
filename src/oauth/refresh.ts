@@ -28,7 +28,7 @@ import type { Account, AdapterCredentials } from "../adapters/types.js";
 import { decryptCredentials, encryptCredentials } from "../crypto/credentials.js";
 import type { Store } from "../db/store.js";
 import { postForm, type FetchFn } from "./http.js";
-import { EXPIRY_SKEW_MS, parseTokenResponse, tokenEndpoint, tokenErrorCode } from "./providers.js";
+import { EXPIRY_SKEW_MS, parseTokenResponse, tokenEndpoint, tokenErrorCode, verifiedWrites } from "./providers.js";
 import {
   parseOAuthSecret,
   type OAuthClient,
@@ -193,7 +193,8 @@ export class CredentialService {
     const nextBlob = encryptCredentials(this.deps.masterKey, account.accountId, next);
     let swapped: boolean;
     try {
-      swapped = await this.deps.store.replaceCredentials(userId, account.accountId, blob, nextBlob);
+      swapped = await this.deps.store.replaceCredentials(userId, account.accountId, blob, nextBlob,
+        verifiedWrites(secret.provider, tokens.scopes));
     } catch {
       // Persisting failed: using the new access token would lose a rotated refresh token.
       throw new AdapterError("provider_error");

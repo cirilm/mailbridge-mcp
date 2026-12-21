@@ -138,10 +138,12 @@ export class Store {
    * Compare-and-swap of the encrypted credentials: writes `next` only while the row still holds
    * `expected`. False means someone else (a reconnect or another refresh) changed it first.
    */
-  async replaceCredentials(userId: string, accountId: string, expected: string, next: string): Promise<boolean> {
+  async replaceCredentials(userId: string, accountId: string, expected: string, next: string, verified: readonly WriteCapability[] = []): Promise<boolean> {
     const r = await this.pool.query(
-      "UPDATE accounts SET credentials = $4 WHERE user_id = $1 AND account_id = $2 AND credentials = $3",
-      [userId, accountId, expected, next],
+      `UPDATE accounts SET credentials = $4, granted_capabilities =
+         ARRAY(SELECT unnest(granted_capabilities) INTERSECT SELECT unnest($5::text[]))
+       WHERE user_id = $1 AND account_id = $2 AND credentials = $3`,
+      [userId, accountId, expected, next, verified],
     );
     return (r.rowCount ?? 0) === 1;
   }

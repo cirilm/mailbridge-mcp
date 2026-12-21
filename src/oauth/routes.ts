@@ -11,7 +11,7 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { CALLBACK_DEADLINE_MS, type OAuthOnboarding } from "./onboarding.js";
-import { RANDOM_VALUE } from "./sessions.js";
+import { RANDOM_VALUE, writeConsent, type WriteConsent } from "./sessions.js";
 import { OAuthError, isOAuthProvider, messageFor, type OAuthFailure, type OAuthProvider } from "./types.js";
 
 export const MAX_START_BODY_BYTES = 4096;
@@ -122,8 +122,8 @@ async function readSmallBody(req: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-/** Parses the start body: empty or `{}` for Gmail; `{"tenant": "<guid>"}` for Microsoft 365. Nothing else is accepted. */
-async function startBody(req: IncomingMessage): Promise<{ tenant?: unknown }> {
+/** Parses the start body: empty or `{}` for Gmail; `{"tenant": "<guid>"}` for Microsoft 365. Write consent additionally requires account_id and write_access. */
+async function startBody(req: IncomingMessage): Promise<{ tenant?: unknown; consent?: WriteConsent }> {
   const body = await readSmallBody(req);
   if (body.length === 0) return {};
   if (!/^application\/json\s*(;|$)/i.test(req.headers["content-type"] ?? "")) throw new OAuthError("invalid_request");
@@ -135,8 +135,12 @@ async function startBody(req: IncomingMessage): Promise<{ tenant?: unknown }> {
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new OAuthError("invalid_request");
   const keys = Object.keys(parsed);
-  if (keys.some((k) => k !== "tenant")) throw new OAuthError("invalid_request");
-  return keys.length === 0 ? {} : { tenant: (parsed as { tenant?: unknown }).tenant };
+  if (keys.some((k) => !["tenant", "account_id", "write_access"].includes(k))) throw new OAuthError("invalid_request");
+  const data = parsed as Record<string, unknown>;
+  if (keys.every((k) => k === "tenant")) return { tenant: data.tenant };
+  const consent = writeConsent(data.account_id, data.write_access);
+  if (!consent) throw new OAuthError("invalid_request");
+  return { tenant: data.tenant, consent };
 }
 
 /**
@@ -185,7 +189,7 @@ async function handleStart(deps: RouterDeps, provider: OAuthProvider, req: Incom
   const userId = bearer ? await deps.authenticate(bearer) : null;
   if (userId === null) throw new OAuthError("unauthorized");
   const body = await startBody(req);
-  const launchUrl = await deps.onboarding.start(userId, provider, body.tenant);
+  const launchUrl = await deps.onboarding.start(userId, provider, body.tenant, body.consent);
   sendJson(res, 200, { launch_url: launchUrl, expires_in: 120 });
 }
 

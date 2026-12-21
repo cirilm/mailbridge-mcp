@@ -168,7 +168,7 @@ describe("refresh", () => {
     expect(stored(h).expiresAt).toBe(h.redis.clock + 3600_000);
     expect(h.redis.keys()).toEqual([]);
     // The statement is a user- and account-scoped compare-and-swap on the exact old blob.
-    expect(h.pg.statements).toContain("UPDATE accounts SET credentials = $4 WHERE user_id = $1 AND account_id = $2 AND credentials = $3");
+    expect(h.pg.statements).toContainEqual(expect.stringContaining("WHERE user_id = $1 AND account_id = $2 AND credentials = $3"));
   });
 
   it("persists a rotated refresh token before the new access token is used", async () => {
@@ -628,3 +628,17 @@ describe("failures", () => {
 function location_state(location: string): string {
   return new URL(location).searchParams.get("state") ?? "";
 }
+
+it.each([
+  ["Mail.ReadWrite Mail.Send", ["draft"], ["draft"]],
+  ["Mail.ReadWrite", ["draft", "send"], ["draft"]],
+  ["Mail.Read", ["draft", "send"], []],
+  [undefined, ["draft", "send"], []],
+] as const)("atomically intersects existing grants on refresh with %s", async (scope, before, after) => {
+  const h = harness({ handler: providerHandler({
+    [MS_TOKEN]: () => jsonResponse({ access_token: "synthetic", expires_in: 3600, token_type: "Bearer", scope }),
+  }) });
+  const row = seed(h, m365Secret(h), "m365", { granted_capabilities: before });
+  await service(h).credentialsFor("user-1", account({ provider: "m365" }));
+  expect(row.granted_capabilities).toEqual(after);
+});

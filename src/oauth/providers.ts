@@ -6,6 +6,7 @@
  * never read (their claims are not verified here), so identity comes only from provider APIs
  * called with the access token.
  */
+import type { WriteCapability } from "../adapters/types.js";
 import { getBearerJson, type HttpOptions } from "./http.js";
 import { OAuthError, isGuid, isToken, type OAuthProvider } from "./types.js";
 
@@ -52,7 +53,19 @@ export function expectedIssuer(provider: OAuthProvider, tenant?: string): string
   return provider === "gmail" ? GOOGLE_ISSUER : `https://login.microsoftonline.com/${tenant ?? ""}/v2.0`;
 }
 
+const COMPOSE = "https://www.googleapis.com/auth/gmail.compose";
+
+// Google bundles sending into compose. The caller must intersect these with
+// explicit local consent even if a token includes previously approved scopes.
+export function verifiedWrites(provider: OAuthProvider, scopes: readonly string[]): WriteCapability[] {
+  if (provider === "gmail") return scopes.includes(COMPOSE) && scopes.includes(GMAIL_READONLY_SCOPE) ? ["draft", "send"] : [];
+  const short = scopes.map((s) => s.replace(/^https:\/\/graph\.microsoft\.com\//i, "").toLowerCase());
+  if (!short.includes("mail.readwrite")) return [];
+  return short.includes("mail.send") ? ["draft", "send"] : ["draft"];
+}
+
 export interface AuthorizeParams {
+  access?: WriteCapability;
   clientId: string;
   redirectUri: string;
   state: string;
@@ -71,13 +84,15 @@ export function buildAuthorizeUrl(provider: OAuthProvider, p: AuthorizeParams): 
   q.set("code_challenge", p.codeChallenge);
   q.set("code_challenge_method", "S256");
   if (provider === "gmail") {
-    q.set("scope", GOOGLE_SCOPES.join(" "));
+    q.set("scope", (p.access ? [...GOOGLE_SCOPES, COMPOSE] : GOOGLE_SCOPES).join(" "));
     q.set("access_type", "offline");
     q.set("prompt", "consent select_account");
   } else {
-    q.set("scope", M365_SCOPES.join(" "));
+    const scopes = p.access ? ["Mail.ReadWrite", "User.Read", "offline_access"] : [...M365_SCOPES];
+    if (p.access === "send") scopes.push("Mail.Send");
+    q.set("scope", scopes.join(" "));
     q.set("response_mode", "query");
-    q.set("prompt", "select_account");
+    q.set("prompt", p.access ? "consent" : "select_account");
   }
   return url.toString();
 }
@@ -115,7 +130,7 @@ export function parseTokenResponse(json: unknown, now: number): TokenSet {
 export function hasRequiredScopes(provider: OAuthProvider, granted: readonly string[]): boolean {
   if (provider === "gmail") return GOOGLE_SCOPES.every((s) => granted.includes(s));
   const short = new Set(granted.map((s) => s.replace(/^https:\/\/graph\.microsoft\.com\//i, "").toLowerCase()));
-  return short.has("mail.read") && short.has("user.read");
+  return (short.has("mail.read") || short.has("mail.readwrite")) && short.has("user.read");
 }
 
 /** OAuth error body of a failed token request: only the fixed `error` string is read. */
