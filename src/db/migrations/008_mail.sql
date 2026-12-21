@@ -23,7 +23,10 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE TRIGGER consent_change BEFORE UPDATE OF auth_type,organize_enabled,granted_capabilities ON accounts
-  FOR EACH ROW EXECUTE FUNCTION invalidate_consent();
+  FOR EACH ROW WHEN (OLD.auth_type IS DISTINCT FROM NEW.auth_type
+    OR OLD.organize_enabled IS DISTINCT FROM NEW.organize_enabled
+    OR NOT (OLD.granted_capabilities @> NEW.granted_capabilities AND OLD.granted_capabilities <@ NEW.granted_capabilities))
+  EXECUTE FUNCTION invalidate_consent();
 
 CREATE TABLE organization_attempts (
   user_id text NOT NULL, account_id text NOT NULL, fingerprint text NOT NULL CHECK(fingerprint ~ '^[0-9a-f]{64}$'),
@@ -39,6 +42,9 @@ CREATE UNIQUE INDEX unresolved_move ON organization_attempts(user_id,account_id,
 CREATE TABLE notification_jobs (
   user_id text NOT NULL, account_id text NOT NULL, PRIMARY KEY(user_id,account_id),
   FOREIGN KEY(user_id,account_id) REFERENCES accounts(user_id,account_id) ON DELETE CASCADE,
+  lifecycle text[] NOT NULL DEFAULT '{}', claimed_lifecycle text[] NOT NULL DEFAULT '{}',
+  failures integer NOT NULL DEFAULT 0,
+  alert_after timestamptz NOT NULL DEFAULT now(),
   alert_pending boolean NOT NULL DEFAULT false,
   telegram_user_id text, cursor_value text CHECK(octet_length(cursor_value) BETWEEN 1 AND 16384),
   due timestamptz NOT NULL DEFAULT now(), dirty boolean NOT NULL DEFAULT true,
@@ -55,6 +61,8 @@ CREATE INDEX notification_page ON notification_events(user_id,account_id,event_i
 CREATE INDEX notification_expiry ON notification_events(expires_at);
 
 CREATE TABLE notification_push (
+  binding_id uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(),
+  address_hash text NOT NULL,
   user_id text NOT NULL, account_id text NOT NULL, PRIMARY KEY(user_id,account_id),
   FOREIGN KEY(user_id,account_id) REFERENCES notification_jobs ON DELETE CASCADE,
   provider text NOT NULL CHECK(provider IN ('gmail','m365')),
@@ -66,8 +74,15 @@ CREATE TABLE notification_push (
   CHECK(CASE WHEN provider='gmail' THEN subscription_id IS NULL AND tenant IS NULL AND resource IS NULL AND state_hash IS NULL
     ELSE tenant IS NOT NULL AND resource IS NOT NULL AND state_hash IS NOT NULL END)
 );
+CREATE TABLE notification_hints (
+  binding_id uuid REFERENCES notification_push(binding_id) ON DELETE CASCADE,
+  fingerprint text NOT NULL, expires_at timestamptz NOT NULL,
+  PRIMARY KEY(binding_id,fingerprint)
+);
+CREATE INDEX hint_expiry ON notification_hints(expires_at);
 -- Independent of owner/account lifetime. No credentials or callback secrets.
 CREATE TABLE notification_cleanup (
+  address_hash text NOT NULL, failures integer NOT NULL DEFAULT 0,
   id bigserial PRIMARY KEY, user_id text NOT NULL, account_id text NOT NULL, provider text NOT NULL,
   subscription_id text, tenant uuid, resource text, expires_at timestamptz NOT NULL,
   due timestamptz NOT NULL DEFAULT now(), lease uuid, lease_until timestamptz
@@ -75,8 +90,8 @@ CREATE TABLE notification_cleanup (
 CREATE FUNCTION queue_push_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF OLD.expires_at > now() AND (OLD.provider='gmail' OR OLD.subscription_id IS NOT NULL) THEN
-    INSERT INTO notification_cleanup(user_id,account_id,provider,subscription_id,tenant,resource,expires_at)
-      VALUES(OLD.user_id,OLD.account_id,OLD.provider,OLD.subscription_id,OLD.tenant,OLD.resource,OLD.expires_at);
+    INSERT INTO notification_cleanup(address_hash,user_id,account_id,provider,subscription_id,tenant,resource,expires_at)
+      VALUES(OLD.address_hash,OLD.user_id,OLD.account_id,OLD.provider,OLD.subscription_id,OLD.tenant,OLD.resource,OLD.expires_at);
   END IF;
   RETURN OLD;
 END $$;

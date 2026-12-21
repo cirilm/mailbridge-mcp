@@ -69,7 +69,7 @@ export type AppConfig = Pick<
   | "S3_ACCESS_KEY"
   | "S3_SECRET_KEY"
   | "S3_FORCE_PATH_STYLE"
-> & AuthEnv & Partial<Pick<Config, "IMAP_ENABLED" | "ORGANIZE_ENABLED">>;
+> & AuthEnv & Partial<Pick<Config, "IMAP_ENABLED" | "ORGANIZE_ENABLED" | "NOTIFICATIONS_ENABLED">>;
 
 export interface AppDeps {
   approvalChannel?: ApprovalChannel;
@@ -250,7 +250,9 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     }
     if (auth.policy && ["/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp"].includes(url.pathname)) {
       res.writeHead(200, {"content-type":"application/json"}).end(JSON.stringify({
-        resource: auth.policy.resource, authorization_servers:[auth.policy.issuer], scopes_supported:scopes,
+        resource: auth.policy.resource, authorization_servers:[auth.policy.issuer], scopes_supported:scopes.filter(s =>
+          (s !== "organize" || deps.config.ORGANIZE_ENABLED === "true") &&
+          (s !== "notify" || deps.config.NOTIFICATIONS_ENABLED === "true")),
         bearer_methods_supported:["header"],
       }));
       return;

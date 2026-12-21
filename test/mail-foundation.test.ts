@@ -1,3 +1,5 @@
+import { CredentialService } from "../src/oauth/refresh.js";
+import { CLIENTS, GOOGLE_TOKEN, MASTER_KEY, harness, jsonResponse, providerHandler } from "./oauth-fakes.js";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -109,6 +111,112 @@ describe.skipIf(!bin)("populated 007 upgrade and durable access checks", () => {
     expect(fresh?.grantedCapabilities).toEqual(["organize"]);
     expect(fresh?.consentRevision).not.toBe(account.consentRevision);
   });
+  it("keeps live consent through an actual refresh and reorder but rejects changed grants", async () => {
+    const accounts = new Store(db());
+    const h = harness({deps:{store:accounts},handler:providerHandler({
+      [GOOGLE_TOKEN]:()=>jsonResponse({access_token:"test",refresh_token:"test",expires_in:3600,token_type:"Bearer",
+        scope:"openid "+GMAIL_READONLY_SCOPE+" "+GMAIL_READONLY_SCOPE.replace("readonly","compose")}),
+    })});
+    const launch = async (accountId?:string) => {
+      const url = await h.onboarding.start("v","gmail",undefined,accountId ? {accountId,access:"draft"} : undefined);
+      const {location,binding} = await h.onboarding.launch("gmail",new URL(url).searchParams.get("ticket")!);
+      return () => h.onboarding.callback("gmail",{state:new URL(location).searchParams.get("state")!,
+        code:"test",providerError:false},binding);
+    };
+    expect((await (await launch())()).ok).toBe(true);
+    const id = (await db().query("SELECT account_id FROM accounts WHERE address='alice@example.test'")).rows[0].account_id;
+    await db().query("UPDATE accounts SET granted_capabilities='{draft,send}' WHERE account_id=$1",[id]);
+    const callback = await launch(id);
+    const account = (await accounts.getAccount("v",id))!;
+    const credentials = new CredentialService({store:accounts,redis:h.redis,clients:CLIENTS,masterKey:MASTER_KEY,
+      fetchImpl:h.net.fetchImpl,now:()=>Date.now()+3700000});
+    await credentials.credentialsFor("v",account);
+    expect(h.net.requests.some(r=>r.form?.grant_type==="refresh_token")).toBe(true);
+    await db().query("UPDATE accounts SET granted_capabilities='{send,draft}' WHERE account_id=$1",[id]);
+    const revision = async () => (await accounts.getAccount("v",id))!.consentRevision;
+    expect(await revision()).toBe(account.consentRevision);
+    expect((await callback()).ok).toBe(true);
+    const stale = await launch(id);
+    for (const assignment of ["granted_capabilities='{}'","organize_enabled=true","auth_type='app_password'"]) {
+      const before = await revision();
+      await db().query("UPDATE accounts SET "+assignment+" WHERE account_id=$1",[id]);
+      expect(await revision()).not.toBe(before);
+      if (assignment.startsWith("granted")) expect(await stale()).toMatchObject({ok:false,code:"conflict"});
+    }
+    await db().query("DELETE FROM accounts WHERE account_id=$1",[id]);
+  });
+  it("rejects missing scopes asynchronously and bounds decimal cursors before SQL",async () => {
+    const denied = {...grant,scopes:["read"]};
+    await expect(store.configure(denied,"a",true)).rejects.toMatchObject({code:"policy_blocked"});
+    await expect(store.list(denied,"a")).rejects.toMatchObject({code:"policy_blocked"});
+    await expect(store.list(grant,"a","9223372036854775808")).rejects.toMatchObject({code:"policy_blocked"});
+    expect(await store.list(grant,"a","9223372036854775807")).toEqual([]);
+  });
+  it("retains lifecycle signals through failures, expired leases and concurrent identical events",async () => {
+    await store.configure(grant,"c",true);
+    const first = (await store.claim())[0]!;
+    const b = {tenant,resource:"resource",subscriptionId:"subscription",clientState:randomUUID()};
+    await store.prepareGraph(first,tenant,b.resource,b.clientState,randomUUID());
+    await store.bindGraph(first,b,expiry);
+    for (const bad of [{resource:"other"},{subscriptionId:"other"},{tenant:"invalid"},{clientState:randomUUID()}])
+      expect(await store.wakeGraph({...b,...bad},"signal","missed")).toBe(0);
+    const signals = ["missed","subscriptionRemoved","reauthorizationRequired"] as const;
+    for (const signal of signals) expect(await store.wakeGraph(b,"signal",signal)).toBe(1);
+    expect(await new NotificationStore(db(),config).wakeGraph(b,"signal","missed")).toBe(0);
+    const page = {cursor:"ok",messageIds:[]};
+    await store.complete(first,page);
+    const next = (await store.claim())[0]!;
+    expect(next.lifecycle.sort()).toEqual([...signals].sort());
+    await store.wakeGraph(b,"second","missed");
+    await store.complete(next,null);
+    await store.wakeGraph(b,"third");
+    expect(await store.claim()).toEqual([]);
+    expect((await db().query("SELECT dirty,failures,due BETWEEN now()+interval '10 seconds' AND now()+interval '31 seconds' AS bounded FROM notification_jobs")).rows[0])
+      .toEqual({dirty:true,failures:1,bounded:true});
+    await db().query("UPDATE notification_jobs SET due=now(),failures=7");
+    const retry = (await store.claim())[0]!;
+    expect(retry.lifecycle.sort()).toEqual([...signals].sort());
+    await store.complete(retry,null);
+    expect((await db().query("SELECT failures,due BETWEEN now()+interval '29 minutes' AND now()+interval '1 hour' AS bounded FROM notification_jobs")).rows[0])
+      .toEqual({failures:7,bounded:true});
+    await db().query("UPDATE notification_jobs SET due=now()");
+    await store.claim();
+    await db().query("UPDATE notification_jobs SET lease_until=now()");
+    const recovered = (await store.claim())[0]!;
+    expect(recovered.lifecycle.sort()).toEqual([...signals].sort());
+    await store.wakeGraph(b,"fourth","missed");
+    await store.complete(recovered,page);
+    const last = (await store.claim())[0]!;
+    expect(last.lifecycle).toEqual(["missed"]);
+    await store.complete(last,page);
+    await db().query("UPDATE notification_hints SET expires_at=now()");
+    await store.prune();
+    expect(await store.wakeGraph(b,"signal","missed")).toBe(1);
+    expect((await store.claim())[0]!.lifecycle).toEqual(["missed"]);
+  });
+  it("locks the owner before the job and skips an owner disabled during claim",async () => {
+    await store.configure(grant,"a",true);
+    await store.configure(other,"b",true);
+    const c = await db().connect();
+    let pending: ReturnType<typeof store.claim> | undefined;
+    try {
+      await c.query("BEGIN");
+      const pid = (await c.query("UPDATE users SET disabled_at=now() WHERE user_id='u' RETURNING pg_backend_pid() AS pid")).rows[0].pid;
+      pending = store.claim();
+      const until = Date.now()+3000;
+      while (!(await db().query("SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))",[pid])).rowCount) {
+        if (Date.now()>until) throw new Error("claim did not wait for owner");
+        await new Promise(resolve=>setTimeout(resolve,10));
+      }
+      await c.query("SELECT FROM notification_jobs WHERE user_id='u' FOR UPDATE NOWAIT");
+      await c.query("COMMIT");
+      expect((await pending).map(j=>j.accountId)).toEqual(["b"]);
+    } finally {
+      await c.query("ROLLBACK");
+      c.release();
+      await pending;
+    }
+  });
   it("fences stale leases, deduplicates with expiry and charges scoped quota", async () => {
     await store.configure(grant,"a",true);
     const claimed = (await Promise.all([store.claim(),store.claim()])).flat();
@@ -117,6 +225,8 @@ describe.skipIf(!bin)("populated 007 upgrade and durable access checks", () => {
     expect(await store.claim()).toEqual([]);
     await db().query("UPDATE notification_jobs SET lease_until=now()");
     const [job] = await store.claim();
+    await expect(store.recheck(old!)).rejects.toThrow();
+    expect((await store.recheck(job!)).accountId).toBe("a");
     await expect(store.complete(old!,null)).rejects.toThrow();
     const page = {cursor:"one",messageIds:["id","id"],more:true};
     expect(await store.complete(job!,page)).toEqual({count:1,alertPending:false});
@@ -133,8 +243,8 @@ describe.skipIf(!bin)("populated 007 upgrade and durable access checks", () => {
     await store.configure(other,"b",true);
     const jobs = await store.claim();
     for (const job of jobs) await store.watch(job,expiry);
-    expect(await store.wakeGmail("A@example.test")).toBe(2);
-    await store.wakeGmail("a@example.test");
+    expect(await store.wakeGmail("A@example.test","hint")).toBe(2);
+    expect(await store.wakeGmail("a@example.test","hint")).toBe(0);
     for (const job of jobs) await store.complete(job,{cursor:"two",messageIds:[]});
     expect((await store.claim()).map(j=>j.cursor)).toEqual(["two","two"]);
     await store.configure(grant,"a",false);
@@ -142,7 +252,13 @@ describe.skipIf(!bin)("populated 007 upgrade and durable access checks", () => {
     await store.configure(other,"b",false);
     const cleanup = await store.claimCleanup();
     expect(cleanup).toHaveLength(2);
+    expect((await store.recheckCleanup(cleanup[0]!)).provider).toBe("gmail");
     await store.finishCleanup(cleanup[0]!,true);
+    await expect(store.recheckCleanup(cleanup[0]!)).rejects.toThrow();
+    const remaining = cleanup[1]!;
+    if (remaining.userId==="u") await store.configure(other,"b",true);
+    else await store.configure(grant,"a",true);
+    await expect(store.recheckCleanup(remaining)).rejects.toThrow();
   });
   it("rejects disabled owners, identities, revoked opt-ins and reauth", async () => {
     await store.configure(grant,"a",true);
@@ -156,9 +272,11 @@ describe.skipIf(!bin)("populated 007 upgrade and durable access checks", () => {
     await db().query("UPDATE identities SET disabled_at=NULL");
     const [job] = await store.claim();
     await db().query("UPDATE identities SET disabled_at=now()");
+    await expect(store.recheck(job!)).rejects.toThrow();
     await expect(store.complete(job!,null)).rejects.toThrow();
     await db().query("UPDATE identities SET disabled_at=NULL");
     await store.configure(grant,"a",false);
+    await expect(store.recheck(job!)).rejects.toThrow();
     await expect(store.complete(job!,null)).rejects.toThrow();
   });
   it("requires separate chat consent and consumes coalesced alerts once", async () => {
@@ -169,7 +287,11 @@ describe.skipIf(!bin)("populated 007 upgrade and durable access checks", () => {
     await store.complete(job,{cursor:"first",messageIds:["id","id2"],more:true});
     expect(await store.takeAlert(job)).toBe("123");
     expect(await store.takeAlert(job)).toBeUndefined();
-    await store.complete((await store.claim())[0]!,{cursor:"next",messageIds:["id3"]});
+    await store.complete((await store.claim())[0]!,{cursor:"next",messageIds:["id3"],more:true});
+    expect(await store.takeAlert(job)).toBeUndefined();
+    await db().query("UPDATE notification_jobs SET alert_after=now()");
+    expect(await store.takeAlert(job)).toBe("123");
+    await store.complete((await store.claim())[0]!,{cursor:"third",messageIds:["id4"]});
     await db().query("UPDATE users SET telegram_user_id=NULL,telegram_chat=NULL WHERE user_id='u'");
     expect(await store.takeAlert(job)).toBeUndefined();
   });
@@ -182,9 +304,9 @@ describe.skipIf(!bin)("populated 007 upgrade and durable access checks", () => {
     expect(await store.pendingGraph(nonce)).toBe(true);
     await store.bindGraph(job,b,expiry);
     expect(await store.pendingGraph(nonce)).toBe(false);
-    expect(await store.wakeGraph({...b,tenant:randomUUID()})).toBe(0);
-    expect(await store.wakeGraph({...b,clientState:randomUUID()})).toBe(0);
-    expect(await store.wakeGraph(b)).toBe(1);
+    expect(await store.wakeGraph({...b,tenant:randomUUID()},"hint")).toBe(0);
+    expect(await store.wakeGraph({...b,clientState:randomUUID()},"hint")).toBe(0);
+    expect(await store.wakeGraph(b,"hint")).toBe(1);
     await db().query("DELETE FROM accounts WHERE account_id='c'");
     const rows = (await db().query("SELECT * FROM notification_cleanup")).rows;
     expect(rows[0]).toMatchObject({subscription_id:b.subscriptionId,expires_at:expiry});

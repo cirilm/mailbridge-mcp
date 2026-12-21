@@ -776,7 +776,7 @@ it("enforces public metadata, scope boundaries and socket limits before dispatch
     headers:{authorization:"Bearer "+BEARER,"x-forwarded-for":"192.0.2.1","content-type":"application/json"}});
   try {
     for (const suffix of ["","/mcp"])
-      expect(await (await fetch(base+"/.well-known/oauth-protected-resource"+suffix)).json()).toMatchObject({resource:ORIGIN+"/mcp"});
+      expect(await (await fetch(base+"/.well-known/oauth-protected-resource"+suffix)).json()).toMatchObject({resource:ORIGIN+"/mcp",scopes_supported:["read","draft","send","connect"]});
     expect((await fetch(base+"/mcp")).headers.get("www-authenticate")).toContain("resource_metadata");
     expect((await post([])).status).toBe(400);
     for (const name of ["list_accounts","search_messages","get_message","get_attachment","send_draft","create_draft"]) {
