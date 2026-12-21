@@ -1,17 +1,13 @@
-import type pg from "pg";
 import type { ApprovalChannel } from "./approval.js";
 import { TELEGRAM_ID, TelegramApprovalError, bounded } from "./errors.js";
+import { Finalizer } from "./finalization.js";
 import { approvalText, finalText, staleText, type FinalOutcome } from "./format.js";
 import type { PgPool } from "./pg.js";
+import { registerDelivery } from "./registration.js";
+import { SET_TIMEOUTS, connect, failure, type Db } from "./tx.js";
 import type { TelegramTransport } from "./transport.js";
 
 export const DEFAULT_TRANSPORT_TIMEOUT_MS = 10_000;
-
-/** Lock and statement timeouts surface as the fixed `timeout`; every other failure is passed on unchanged. */
-function failure(error: unknown): unknown {
-  const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
-  return code === "55P03" || code === "57014" ? new TelegramApprovalError("timeout") : error;
-}
 
 /** Approval IDs travel in `callback_data` (64 bytes at most): `a:<id>` approves, `r:<id>` rejects. */
 export const APPROVAL_ID = /^[A-Za-z0-9_-]{1,62}$/;
@@ -34,9 +30,6 @@ export interface Delivery {
   messageId: string;
 }
 
-/** The slice of a pooled connection the claim transaction uses. */
-type Db = pg.PoolClient;
-
 /** What the sender needs once it holds the claim. */
 interface Claim {
   chatId: string;
@@ -53,11 +46,15 @@ interface Claim {
  * edit removes it; a second press is answered "already approved" and decides nothing.
  */
 export class DeliveryUi {
+  private readonly finalizer: Finalizer;
+
   constructor(
     private readonly pool: PgPool,
     private readonly transport: TelegramTransport,
     private readonly timeoutMs: number,
-  ) {}
+  ) {
+    this.finalizer = new Finalizer(pool, transport, timeoutMs);
+  }
 
   /** Best effort; a failed edit never changes what was decided. */
   async edit(delivery: Delivery, text: string): Promise<boolean> {
@@ -79,7 +76,13 @@ export class DeliveryUi {
    * 1. A short transaction rechecks the intent and the owner's binding under row locks and inserts the approval's
    *    row in `telegram_prompt_claims` (`ON CONFLICT DO NOTHING RETURNING`). It commits before Telegram is called.
    * 2. Only the caller that inserted the claim sends, once, bounded, outside any transaction.
-   * 3. The returned message is then recorded in `telegram_deliveries`.
+   * 3. The returned message is recorded in `telegram_deliveries` by `registerDelivery`: a dedicated short
+   *    transaction that locks the claim row, requires it not to be abandoned and inserts the delivery, with
+   *    server-side lock and statement timeouts and no client-side race. A delivery is recorded for a matching
+   *    intent and binding even when the intent is no longer live, so the message can still be closed; the request
+   *    then fails with `not_pending`. If COMMIT's result is unknown, the recheck runs in a fresh transaction under
+   *    the same claim lock: an exact delivery is success, none marks the claim abandoned before the buttons are
+   *    taken away, and an unsettled recheck never touches the message.
    *
    * A duplicate request finds the recorded delivery and returns, or, while the claim holder has not recorded one,
    * is refused with `not_pending`. A claim is never released, not even after a timeout: the message may exist, and
@@ -110,30 +113,19 @@ export class DeliveryUi {
     if (claim !== undefined) await this.deliver(req, claim);
   }
 
-  /** A pooled connection, waiting at most `ms`. A connection that arrives after that is released again. */
-  private async connect(ms: number): Promise<Db> {
-    const pending = this.pool.connect();
-    try {
-      return await bounded(pending, ms);
-    } catch (error) {
-      pending.then((late) => late.release(), () => undefined);
-      throw failure(error);
-    }
-  }
-
   /**
    * Step 1. Resolves with what the sender needs when this call took the claim, or undefined when a delivery is
    * already recorded. The transaction is short: lock and statement timeouts bound every statement, and the
    * connection goes back to the pool before Telegram is called.
    */
   private async claim(req: Parameters<ApprovalChannel["requestApproval"]>[0]): Promise<Claim | undefined> {
-    const db = await this.connect(this.timeoutMs);
+    const db = await connect(this.pool, this.timeoutMs);
     let open = false;
     let broken = false;
     try {
       await db.query("BEGIN");
       open = true;
-      await db.query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)", [`${this.timeoutMs}ms`]);
+      await db.query(SET_TIMEOUTS, [`${this.timeoutMs}ms`]);
       // Shared row locks keep the intent and the binding from changing until the claim is committed.
       const found = await db.query<IntentRow>(
         `SELECT s.status, s.draft_id, (s.expires_at > clock_timestamp()) AS live,
@@ -229,23 +221,32 @@ export class DeliveryUi {
       throw new TelegramApprovalError("transport_failed");
     }
 
-    try {
-      const recorded = await bounded(
-        this.pool.query(
-          `INSERT INTO telegram_deliveries (approval_id, user_id, telegram_user_id, chat_id, message_id)
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT (approval_id) DO NOTHING
-           RETURNING approval_id`,
-          [req.approvalId, req.userId, claim.telegramUserId, claim.chatId, sent.messageId],
-        ),
-        this.timeoutMs,
-      );
-      // Another writer recorded a delivery first: ours is a stray message whose buttons can never be honoured.
-      if (recorded.rows.length === 0) await this.edit(placed, staleText());
-    } catch {
-      // The buttons on a message with no delivery row can never be honoured, so take them away.
-      await this.edit(placed, staleText());
-      throw new TelegramApprovalError("delivery_not_recorded");
+    const registration = await registerDelivery(this.pool, this.timeoutMs, {
+      approvalId: req.approvalId,
+      userId: req.userId,
+      telegramUserId: claim.telegramUserId,
+      chatId: claim.chatId,
+      messageId: sent.messageId,
+    });
+    switch (registration.kind) {
+      case "recorded":
+        if (registration.live) return;
+        // The prompt is recorded but its intent is no longer live and pending. Close the message now if the
+        // intent is already terminal; otherwise the final edit follows when the core settles the intent.
+        await this.finalizer.run(req.approvalId).catch(() => undefined);
+        throw new TelegramApprovalError("not_pending");
+      case "stray":
+        // Another delivery is the recorded one: this message's buttons can never be honoured.
+        await this.edit(placed, staleText());
+        return;
+      case "abandoned":
+      case "not_recorded":
+        // No delivery exists for this message and none can be recorded any more.
+        await this.edit(placed, staleText());
+        throw new TelegramApprovalError("delivery_not_recorded");
+      case "unresolved":
+        // A delivery may exist for this message: leave it exactly as it is.
+        throw new TelegramApprovalError("delivery_not_recorded");
     }
   }
 
@@ -269,29 +270,20 @@ export class DeliveryUi {
   }
 
   /**
-   * Records the outcome and closes the message. The first outcome wins: the row is claimed with a conditional
-   * update that sets `outcome` and `finalized_at` together, so a repeat or a competing call does nothing. A
-   * message that could not be edited keeps its record; its buttons are removed the next time anyone taps them.
+   * Closes the message of a terminal approval from the outcome the database stores for its send intent. The
+   * `outcome` argument is only the caller's hint: it is validated and then ignored, so a stale or wrong hint can
+   * never change what the message says. An intent that is not terminal yet, a delivery that is already finalized
+   * and one whose edit is leased to another caller or waiting out a backoff are left alone. There is no interim
+   * edit.
+   *
+   * The edit comes first and `outcome` / `finalized_at` are written together only once it is confirmed (or Telegram
+   * says the message can never be edited). A failed edit stays pending: it reports `transport_failed` here and is
+   * retried by the next `finalize` once its backoff has passed, which the core's recovery sweep calls without
+   * anyone tapping again. See `finalization.ts` and docs/telegram.md for the lease and the retry schedule.
    */
   async finalize(approvalId: string, outcome: FinalOutcome): Promise<void> {
     if (!APPROVAL_ID.test(approvalId) || !OUTCOMES.includes(outcome)) throw new TelegramApprovalError("invalid_request");
-    const claimed = await this.pool.query<{ chat_id: string; message_id: string }>(
-      `UPDATE telegram_deliveries SET outcome = $2, finalized_at = clock_timestamp()
-       WHERE approval_id = $1 AND finalized_at IS NULL
-       RETURNING chat_id, message_id`,
-      [approvalId, outcome],
-    );
-    const row = claimed.rows[0];
-    if (row === undefined) return;
-    const delivery = { chatId: row.chat_id, messageId: row.message_id };
-    try {
-      await bounded(
-        this.transport.editMessage({ ...delivery, text: finalText(outcome, approvalId) }),
-        this.timeoutMs,
-      );
-    } catch {
-      throw new TelegramApprovalError("transport_failed");
-    }
+    await this.finalizer.run(approvalId);
   }
 }
 

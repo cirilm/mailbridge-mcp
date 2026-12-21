@@ -120,11 +120,19 @@ describe("button presses", () => {
 
   it("re-edits a finalized message whose first edit failed", async () => {
     const h = await delivered();
+    h.db.intents.get("ap-1")!.status = "sent";
     h.transport.failEdit = true;
     await expect(h.tg.channel.finalize("ap-1", "sent")).rejects.toBeDefined();
     h.transport.failEdit = false;
+    // The retry is not due yet: a tap neither edits nor decides anything.
+    await h.tg.handleUpdate(callbackUpdate({}));
+    expect(h.transport.edits).toHaveLength(0);
+    expect(h.db.deliveries.get("ap-1")?.outcome).toBeNull();
+    // Once it is due, the tap itself is the retry.
+    h.db.now += 6_000;
     await h.tg.handleUpdate(callbackUpdate({}));
     expect(h.transport.edits.at(-1)?.text).toBe(finalText("sent", "ap-1"));
+    expect(h.db.deliveries.get("ap-1")?.outcome).toBe("sent");
     expect(h.sink.calls).toHaveLength(0);
   });
 
@@ -268,6 +276,7 @@ describe("button presses", () => {
     const approve = h.sink.onDecision.bind(h.sink);
     h.sink.onDecision = async (input) => {
       await approve(input);
+      h.db.intents.get("ap-1")!.status = "sent";
       await h.tg.channel.finalize("ap-1", "sent");
     };
     await h.tg.handleUpdate(callbackUpdate({ data: "a:ap-1" }));
@@ -281,6 +290,7 @@ describe("button presses", () => {
     const approve = h.sink.onDecision.bind(h.sink);
     h.sink.onDecision = async (input) => {
       await approve(input);
+      h.db.intents.get("ap-1")!.status = "failed";
       setTimeout(() => void h.tg.channel.finalize("ap-1", "failed"), 0);
     };
     const answerOnce = h.transport.answerCallback.bind(h.transport);

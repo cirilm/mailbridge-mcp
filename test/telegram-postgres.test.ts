@@ -33,6 +33,13 @@ function open(max: number): pg.Pool {
   });
 }
 
+/** The query the core's recovery sweep runs, as documented in docs/telegram.md. */
+const RECOVERY_SELECT = `SELECT approval_id, CASE WHEN status = 'unknown' THEN 'failed' ELSE status END AS outcome
+  FROM send_intents JOIN telegram_deliveries USING (user_id, approval_id)
+  WHERE finalized_at IS NULL AND next_attempt_at <= clock_timestamp()
+    AND status IN ('sent', 'rejected', 'expired', 'failed', 'unknown')
+  ORDER BY next_attempt_at, updated_at LIMIT 100`;
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const noSink = { onDecision: async (): Promise<void> => void Promise.reject(new Error("unused")) };
 
@@ -94,6 +101,7 @@ describe.skipIf(socket === undefined)("Telegram module on a real PostgreSQL", ()
         // Every migration in order, as `npm run migrate` applies them.
         const files = (await readdir(migrations)).filter((f) => f.endsWith(".sql")).sort();
         expect(files).toContain("003_telegram_prompt_claims.sql");
+        expect(files).toContain("004_telegram_recovery.sql");
         for (const file of files) await client.query(await readFile(join(migrations, file), "utf8"));
       } finally {
         client.release();
@@ -452,6 +460,324 @@ describe.skipIf(socket === undefined)("Telegram module on a real PostgreSQL", ()
       // Nothing was expired by this press, so nothing was audited as expired.
       expect(await auditRows(userId)).toBe(0);
       expect(transport.edits.at(-1)?.text).toMatch(/did not complete/);
+    });
+  });
+  describe("registration and final edit recovery", () => {
+    // One shared pool keeps the cluster under its connection limit; tests that need an isolated pool make their own.
+    const common = pool(8);
+    const owner = async (approvalId: string, telegramId: string, ttlSeconds = 600): Promise<string> => {
+      const id = `o${uid()}`;
+      await user(id, telegramId);
+      await intent(approvalId, id, ttlSeconds);
+      return id;
+    };
+
+    function wire(p: pg.Pool, transport = new FakeTransport(), timeoutMs = 2000) {
+      const tg = createTelegramApproval({ pool: p, transport, sink: noSink, webhookSecret: SECRET, log: makeLog(), limits: { transportTimeoutMs: timeoutMs, handlingTimeoutMs: 2000 } });
+      return { transport, tg };
+    }
+
+    const delivery = async (approvalId: string) =>
+      (await admin.query("SELECT outcome, finalized_at IS NOT NULL AS finalized, attempts, next_attempt_at > clock_timestamp() AS waiting, message_id FROM telegram_deliveries WHERE approval_id = $1", [approvalId])).rows[0] as
+        | { outcome: string | null; finalized: boolean; attempts: number; waiting: boolean; message_id: string }
+        | undefined;
+    const claim = async (approvalId: string) =>
+      (await admin.query("SELECT abandoned_at IS NOT NULL AS abandoned FROM telegram_prompt_claims WHERE approval_id = $1", [approvalId])).rows[0] as { abandoned: boolean } | undefined;
+    const setStatus = (approvalId: string, status: string) => admin.query("UPDATE send_intents SET status = $2 WHERE approval_id = $1", [approvalId, status]);
+    const makeDue = (approvalId: string) => admin.query("UPDATE telegram_deliveries SET next_attempt_at = clock_timestamp() - interval '1 second' WHERE approval_id = $1", [approvalId]);
+
+    /**
+     * A pool whose registration transactions end in a COMMIT with an unknown result. `applied`: the server commits
+     * and the reply is lost. `stalled`: the server commits only `lateMs` after the caller was told it failed, as a
+     * backend that is still working when its connection is abandoned. `lost`: the commit never happens.
+     */
+    function lossy(base: pg.Pool, mode: "applied" | "stalled" | "lost", lateMs = 300): pg.Pool {
+      return {
+        query: base.query.bind(base),
+        connect: async () => {
+          const real = await base.connect();
+          let registering = false;
+          let stalled = false;
+          return new Proxy(real, {
+            get(target, prop) {
+              if (prop === "query") {
+                return async (text: unknown, ...rest: unknown[]) => {
+                  if (typeof text === "string" && text.startsWith("INSERT INTO telegram_deliveries")) registering = true;
+                  if (text === "COMMIT" && registering) {
+                    registering = false;
+                    if (mode === "applied") {
+                      await target.query("COMMIT");
+                    } else if (mode === "stalled") {
+                      stalled = true;
+                    }
+                    throw new Error("synthetic connection lost");
+                  }
+                  return (target.query as (...a: unknown[]) => unknown)(text, ...rest);
+                };
+              }
+              if (prop === "release") {
+                return (destroy?: unknown) => {
+                  if (!stalled) return target.release(destroy as boolean | undefined);
+                  setTimeout(() => void target.query("COMMIT").then(() => target.release(), () => target.release(true)), lateMs);
+                  return undefined;
+                };
+              }
+              const value = Reflect.get(target, prop, target) as unknown;
+              return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+            },
+          }) as unknown as pg.PoolClient;
+        },
+      } as unknown as pg.Pool;
+    }
+
+    it("recovers a lost COMMIT reply that was applied: the delivery stays, the message is untouched", async () => {
+      const userId = await owner("pgr-applied", "8001");
+      const { transport, tg } = wire(lossy(common, "applied"));
+      await tg.channel.requestApproval(requestFor("pgr-applied", userId));
+      expect((await delivery("pgr-applied"))?.message_id).toBe(transport.sent[0]?.messageId);
+      expect(transport.edits).toHaveLength(0);
+      expect((await claim("pgr-applied"))?.abandoned).toBe(false);
+      expect(await idleInTransaction()).toBe(0);
+    });
+
+    it("abandons the claim, then closes the message, when the commit never happened", async () => {
+      const userId = await owner("pgr-lost", "8002");
+      const { transport, tg } = wire(lossy(common, "lost"));
+      await expect(tg.channel.requestApproval(requestFor("pgr-lost", userId))).rejects.toMatchObject({ code: "delivery_not_recorded" });
+      expect(await delivery("pgr-lost")).toBeUndefined();
+      expect((await claim("pgr-lost"))?.abandoned).toBe(true);
+      expect(transport.edits.map((e) => e.text)).toEqual([staleText()]);
+      // The abandoned claim cannot take a delivery any more, and no second prompt is sent.
+      await expect(tg.channel.requestApproval(requestFor("pgr-lost", userId))).rejects.toMatchObject({ code: "not_pending" });
+      expect(transport.sent).toHaveLength(1);
+      expect(await idleInTransaction()).toBe(0);
+    });
+
+    it("sees a delivery committed while the recheck waits for the claim lock (it reads with a statement started afterwards)", async () => {
+      const userId = await owner("pgr-stalled", "8003");
+      const { transport, tg } = wire(lossy(common, "stalled", 300));
+      await tg.channel.requestApproval(requestFor("pgr-stalled", userId));
+      expect((await delivery("pgr-stalled"))?.message_id).toBe(transport.sent[0]?.messageId);
+      expect((await claim("pgr-stalled"))?.abandoned).toBe(false);
+      expect(transport.edits).toHaveLength(0);
+    });
+
+    it("leaves the message alone when the recheck cannot settle, because a delivery may exist", async () => {
+      const userId = await owner("pgr-unresolved", "8004");
+      // The commit lands 800 ms late but the recheck's lock timeout (the transport timeout) is 200 ms.
+      const { transport, tg } = wire(lossy(common, "stalled", 800), undefined, 200);
+      await expect(tg.channel.requestApproval(requestFor("pgr-unresolved", userId))).rejects.toMatchObject({ code: "delivery_not_recorded" });
+      expect(transport.edits).toHaveLength(0);
+      await sleep(1000);
+      // The late commit did record the delivery, so its buttons must still work: nothing took them away.
+      expect((await delivery("pgr-unresolved"))?.message_id).toBe(transport.sent[0]?.messageId);
+      expect((await claim("pgr-unresolved"))?.abandoned).toBe(false);
+      expect(transport.edits).toHaveLength(0);
+    });
+
+    /** Holds the claim row's lock from the moment the prompt is sent, until `release()`. */
+    function holdClaim(transport: FakeTransport, approvalId: string, then?: (holder: pg.PoolClient) => Promise<void>) {
+      const send = transport.sendMessage.bind(transport);
+      const state: { holder?: pg.PoolClient; release: () => Promise<void> } = {
+        release: async () => {
+          if (state.holder === undefined) return;
+          await state.holder.query("ROLLBACK").catch(() => undefined);
+          state.holder.release();
+          state.holder = undefined;
+        },
+      };
+      transport.sendMessage = async (input) => {
+        const result = await send(input);
+        state.holder = await admin.connect();
+        await state.holder.query("BEGIN");
+        await state.holder.query("SELECT 1 FROM telegram_prompt_claims WHERE approval_id = $1 FOR UPDATE", [approvalId]);
+        if (then !== undefined) await then(state.holder);
+        return result;
+      };
+      return state;
+    }
+
+    it("ends a lock wait on the claim row with the server's lock timeout: definite, nothing recorded, message closed", async () => {
+      const userId = await owner("pgr-locktimeout", "8005");
+      const transport = new FakeTransport();
+      const held = holdClaim(transport, "pgr-locktimeout");
+      const { tg } = wire(common, transport, 300);
+      try {
+        const started = Date.now();
+        await expect(tg.channel.requestApproval(requestFor("pgr-locktimeout", userId))).rejects.toMatchObject({ code: "delivery_not_recorded" });
+        expect(Date.now() - started).toBeLessThan(2000);
+      } finally {
+        await held.release();
+      }
+      expect(await delivery("pgr-locktimeout")).toBeUndefined();
+      expect((await claim("pgr-locktimeout"))?.abandoned).toBe(false);
+      expect(transport.edits.map((e) => e.text)).toEqual([staleText()]);
+      expect(await idleInTransaction()).toBe(0);
+    });
+
+    it("refuses a registration that waited for a lock while the claim was abandoned (delayed insert after abandonment)", async () => {
+      const userId = await owner("pgr-delayed", "8006");
+      const transport = new FakeTransport();
+      const held = holdClaim(transport, "pgr-delayed", async (holder) => {
+        await holder.query("UPDATE telegram_prompt_claims SET abandoned_at = clock_timestamp() WHERE approval_id = 'pgr-delayed'");
+      });
+      const { tg } = wire(common, transport, 3000);
+      const request = tg.channel.requestApproval(requestFor("pgr-delayed", userId)).catch((e: unknown) => e);
+      await waitForLockWait();
+      // Abandonment commits while the registration is queued behind it; the lock is granted afterwards.
+      await held.holder!.query("COMMIT");
+      held.holder!.release();
+      held.holder = undefined;
+      expect(await request).toMatchObject({ code: "delivery_not_recorded" });
+      expect(await delivery("pgr-delayed")).toBeUndefined();
+      expect(transport.edits.map((e) => e.text)).toEqual([staleText()]);
+    });
+
+    it("records the delivery of an intent that stopped being live before the insert, and closes it", async () => {
+      const userId = await owner("pgr-notlive", "8007");
+      const transport = new FakeTransport();
+      const send = transport.sendMessage.bind(transport);
+      transport.sendMessage = async (input) => {
+        const sent = await send(input);
+        await setStatus("pgr-notlive", "rejected");
+        return sent;
+      };
+      const { tg } = wire(common, transport);
+      await expect(tg.channel.requestApproval(requestFor("pgr-notlive", userId))).rejects.toMatchObject({ code: "not_pending" });
+      expect(await delivery("pgr-notlive")).toMatchObject({ outcome: "rejected", finalized: true });
+      expect(transport.edits.map((e) => e.text)).toEqual([finalText("rejected", "pgr-notlive")]);
+    });
+
+    it("records a delivery for an intent that is pending but past its deadline and keeps its message until the core settles it", async () => {
+      const userId = await owner("pgr-expiring", "8008", 1);
+      const transport = new FakeTransport();
+      const send = transport.sendMessage.bind(transport);
+      transport.sendMessage = async (input) => {
+        const sent = await send(input);
+        await sleep(1300);
+        return sent;
+      };
+      const { tg } = wire(common, transport);
+      await expect(tg.channel.requestApproval(requestFor("pgr-expiring", userId))).rejects.toMatchObject({ code: "not_pending" });
+      expect(await delivery("pgr-expiring")).toMatchObject({ outcome: null, finalized: false });
+      expect(transport.edits).toHaveLength(0);
+      await tg.channel.finalize("pgr-expiring", "expired");
+      expect(transport.edits).toHaveLength(0);
+      await setStatus("pgr-expiring", "expired");
+      await tg.channel.finalize("pgr-expiring", "expired");
+      expect(transport.edits.map((e) => e.text)).toEqual([finalText("expired", "pgr-expiring")]);
+    });
+
+    async function ready(approvalId: string, telegramId: string, status = "rejected") {
+      const userId = await owner(approvalId, telegramId);
+      const first = wire(common);
+      await first.tg.channel.requestApproval(requestFor(approvalId, userId));
+      first.transport.edits.length = 0;
+      await setStatus(approvalId, status);
+      return { userId, ...first };
+    }
+
+    it("lets exactly one of many finalizers across replicas edit, and holds no connection over the edit", async () => {
+      await ready("pgr-concurrent", "8101");
+      const shared = new FakeTransport();
+      let calls = 0;
+      let open: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => void (open = resolve));
+      shared.editMessage = async () => {
+        calls += 1;
+        await gate;
+      };
+      const small = pool(2);
+      const replicas = [wire(small, shared), wire(pool(2), shared), wire(pool(2), shared)];
+      const all = Promise.all(Array.from({ length: 9 }, (_, i) => replicas[i % 3]!.tg.channel.finalize("pgr-concurrent", "sent").catch((e: unknown) => e)));
+      await sleep(200);
+      expect(calls).toBe(1);
+      expect(await idleInTransaction()).toBe(0);
+      expect(small.totalCount).toBe(small.idleCount);
+      open();
+      await all;
+      expect(calls).toBe(1);
+      expect(await delivery("pgr-concurrent")).toMatchObject({ outcome: "rejected", finalized: true, attempts: 1 });
+    });
+
+    it("retries a failed edit without a tap once its backoff has passed, and not before", async () => {
+      await ready("pgr-backoff", "8102", "failed");
+      const transport = new FakeTransport();
+      const { tg } = wire(common, transport);
+      transport.failEdit = true;
+      await expect(tg.channel.finalize("pgr-backoff", "failed")).rejects.toMatchObject({ code: "transport_failed" });
+      expect(await delivery("pgr-backoff")).toMatchObject({ outcome: null, finalized: false, attempts: 1, waiting: true });
+      transport.failEdit = false;
+      await tg.channel.finalize("pgr-backoff", "failed");
+      expect(transport.edits).toHaveLength(0);
+      await makeDue("pgr-backoff");
+      await tg.channel.finalize("pgr-backoff", "sent");
+      expect(transport.edits.map((e) => e.text)).toEqual([finalText("failed", "pgr-backoff")]);
+      expect(await delivery("pgr-backoff")).toMatchObject({ outcome: "failed", finalized: true, attempts: 2 });
+    });
+
+    it("recovers after a crash mid-edit once the lease has run out", async () => {
+      await ready("pgr-crash", "8103", "rejected");
+      const dying = new FakeTransport();
+      dying.editMessage = () => new Promise(() => undefined);
+      void wire(common, dying, 60_000).tg.channel.finalize("pgr-crash", "rejected").catch(() => undefined);
+      await sleep(150);
+      expect(await delivery("pgr-crash")).toMatchObject({ outcome: null, attempts: 1, waiting: true });
+      const survivor = wire(common);
+      await survivor.tg.channel.finalize("pgr-crash", "rejected");
+      expect(survivor.transport.edits).toHaveLength(0);
+      await makeDue("pgr-crash");
+      await survivor.tg.channel.finalize("pgr-crash", "rejected");
+      expect(survivor.transport.edits).toHaveLength(1);
+      expect(await delivery("pgr-crash")).toMatchObject({ outcome: "rejected", finalized: true, attempts: 2 });
+    });
+
+    it("finalizes from the stored terminal status whatever the hint, and never from a pending one", async () => {
+      await ready("pgr-hint", "8104", "failed");
+      const { transport, tg } = wire(common);
+      await tg.channel.finalize("pgr-hint", "sent");
+      expect(transport.edits.map((e) => e.text)).toEqual([finalText("failed", "pgr-hint")]);
+      await owner("pgr-pending", "8105");
+      const other = wire(common);
+      await other.tg.channel.requestApproval(requestFor("pgr-pending", (await admin.query("SELECT user_id FROM send_intents WHERE approval_id = 'pgr-pending'")).rows[0].user_id as string));
+      other.transport.edits.length = 0;
+      await other.tg.channel.finalize("pgr-pending", "sent");
+      expect(other.transport.edits).toHaveLength(0);
+      expect(await delivery("pgr-pending")).toMatchObject({ outcome: null, attempts: 0 });
+    });
+
+    it("closes the record on a permanent edit failure", async () => {
+      await ready("pgr-permanent", "8106", "rejected");
+      const transport = new FakeTransport();
+      transport.editError = { error_code: 400, description: "Bad Request: message to edit not found" };
+      await wire(common, transport).tg.channel.finalize("pgr-permanent", "rejected");
+      expect(await delivery("pgr-permanent")).toMatchObject({ outcome: "rejected", finalized: true });
+    });
+
+    it("serves the documented recovery query: only due, terminal, unfinalized deliveries, oldest due first, at most 100", async () => {
+      for (const [i, status] of (["rejected", "failed", "rejected", "rejected", "pending"] as const).entries()) {
+        const id = `pgr-sweep-${i}`;
+        await ready(id, String(8200 + i), status === "pending" ? "rejected" : status);
+        if (status === "pending") await admin.query("ALTER TABLE send_intents DISABLE TRIGGER send_transition").then(() => admin.query("UPDATE send_intents SET status = 'pending' WHERE approval_id = $1", [id])).finally(() => admin.query("ALTER TABLE send_intents ENABLE TRIGGER send_transition"));
+      }
+      // 0 is due long ago, 1 is due recently, 2 is under a lease, 3 is already finalized, 4 is not terminal.
+      await admin.query("UPDATE telegram_deliveries SET next_attempt_at = clock_timestamp() - interval '2 hours' WHERE approval_id = 'pgr-sweep-0'");
+      await admin.query("UPDATE telegram_deliveries SET next_attempt_at = clock_timestamp() - interval '1 minute' WHERE approval_id = 'pgr-sweep-1'");
+      await admin.query("UPDATE telegram_deliveries SET next_attempt_at = clock_timestamp() + interval '1 hour' WHERE approval_id = 'pgr-sweep-2'");
+      await admin.query("UPDATE telegram_deliveries SET outcome = 'rejected', finalized_at = clock_timestamp() WHERE approval_id = 'pgr-sweep-3'");
+      const due = await admin.query<{ approval_id: string; outcome: string }>(RECOVERY_SELECT);
+      expect(due.rows.filter((r) => r.approval_id.startsWith("pgr-sweep-")).map((r) => [r.approval_id, r.outcome])).toEqual([
+        ["pgr-sweep-0", "rejected"],
+        ["pgr-sweep-1", "failed"],
+      ]);
+      expect(due.rows.length).toBeLessThanOrEqual(100);
+    });
+
+    it("keeps the new columns constrained", async () => {
+      await ready("pgr-constraint", "8300", "rejected");
+      await expect(admin.query("UPDATE telegram_deliveries SET attempts = -1 WHERE approval_id = 'pgr-constraint'")).rejects.toMatchObject({ code: "23514" });
+      const columns = (await admin.query("SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name IN ('telegram_deliveries', 'telegram_prompt_claims') AND column_name IN ('attempts', 'next_attempt_at', 'abandoned_at') ORDER BY 1", [schema])).rows.map((r) => (r as { column_name: string }).column_name);
+      expect(columns).toEqual(["abandoned_at", "attempts", "next_attempt_at"]);
     });
   });
 });

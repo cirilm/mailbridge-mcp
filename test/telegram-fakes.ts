@@ -8,6 +8,14 @@ import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ApprovalDecisionSink } from "../src/telegram/approval.js";
+import { LEASE_FINAL_EDIT, RECORD_FINAL, RESCHEDULE_FINAL_EDIT } from "../src/telegram/finalization.js";
+import {
+  ABANDON_CLAIM,
+  LOCK_CLAIM_FOR_RECHECK,
+  LOCK_OPEN_CLAIM,
+  READ_DELIVERY,
+  RECHECK_DELIVERY,
+} from "../src/telegram/registration.js";
 import { createTelegramApproval, type TelegramApprovalDeps } from "../src/telegram/index.js";
 import type { PgPool } from "../src/telegram/pg.js";
 import type { TelegramTransport } from "../src/telegram/transport.js";
@@ -33,6 +41,9 @@ export interface DeliveryRow {
   message_id: string;
   outcome: string | null;
   finalized_at: number | null;
+  /** Final-edit leases taken so far (default 0) and when the next one may be taken (default: always due), in ms. */
+  attempts?: number;
+  next_attempt_at?: number;
 }
 
 type Undo = () => void;
@@ -45,10 +56,12 @@ export class FakePg {
   intents = new Map<string, IntentRow>();
   deliveries = new Map<string, DeliveryRow>();
   /** Approvals whose Telegram prompt has been claimed (`telegram_prompt_claims`), keyed by approval id. */
-  claims = new Map<string, { user_id: string }>();
+  claims = new Map<string, { user_id: string; abandoned_at?: number | null }>();
   /** `audit_log` rows written for expiry: `[tool, result]` with the intent they belong to. */
   audit: { approval_id: string; user_id: string; account_id: string; tool: string; result: string }[] = [];
   readonly statements: string[] = [];
+  /** The next this-many COMMITs are applied, but their reply is lost: the caller sees a connection error. */
+  lostCommitReplies = 0;
   private failures: { match: RegExp; error: Error }[] = [];
   private hooks: { match: RegExp; run: () => void }[] = [];
 
@@ -151,6 +164,10 @@ export class FakePg {
         }
         if (sql === "COMMIT") {
           end();
+          if (fake.lostCommitReplies > 0) {
+            fake.lostCommitReplies -= 1;
+            throw new Error("synthetic connection lost after COMMIT");
+          }
           return none;
         }
         if (sql === "ROLLBACK") {
@@ -259,7 +276,7 @@ export class FakePg {
       if (intent?.user_id !== userId || user?.telegram_user_id !== telegramId || user.telegram_chat !== chatId) {
         throw Object.assign(new Error("foreign key"), { code: "23503" });
       }
-      this.set(this.deliveries, approvalId, { user_id: userId, telegram_user_id: telegramId, chat_id: chatId, message_id: messageId, outcome: null, finalized_at: null }, journal);
+      this.set(this.deliveries, approvalId, { user_id: userId, telegram_user_id: telegramId, chat_id: chatId, message_id: messageId, outcome: null, finalized_at: null, attempts: 0, next_attempt_at: this.now }, journal);
       return ok([{ approval_id: approvalId }], 1);
     }
     if (sql.startsWith("INSERT INTO telegram_prompt_claims")) {
@@ -284,12 +301,57 @@ export class FakePg {
       const intent = this.intents.get(approvalId);
       return intent === undefined || intent.user_id !== userId ? ok() : ok([{ status: intent.status }]);
     }
-    if (sql.startsWith("UPDATE telegram_deliveries SET outcome = $2, finalized_at = clock_timestamp() WHERE approval_id = $1 AND finalized_at IS NULL RETURNING chat_id, message_id")) {
+    if (sql === norm(LOCK_OPEN_CLAIM)) {
+      const [approvalId, userId] = p as [string, string];
+      const claim = this.claims.get(approvalId);
+      const intent = this.intents.get(approvalId);
+      if (claim === undefined || claim.user_id !== userId || (claim.abandoned_at ?? null) !== null || intent === undefined) return ok();
+      return ok([{ live: intent.status === "pending" && intent.expires_ms > this.now }]);
+    }
+    if (sql === READ_DELIVERY) {
+      const d = this.deliveries.get(p[0] as string);
+      return ok(d === undefined ? [] : [{ chat_id: d.chat_id, message_id: d.message_id }]);
+    }
+    if (sql === norm(LOCK_CLAIM_FOR_RECHECK)) {
+      const [approvalId, userId] = p as [string, string];
+      const claim = this.claims.get(approvalId);
+      if (claim === undefined || claim.user_id !== userId) return ok();
+      return ok([{ abandoned: (claim.abandoned_at ?? null) !== null }]);
+    }
+    if (sql === norm(RECHECK_DELIVERY)) {
+      const d = this.deliveries.get(p[0] as string);
+      const intent = this.intents.get(p[0] as string);
+      if (d === undefined || intent === undefined) return ok();
+      return ok([{ chat_id: d.chat_id, message_id: d.message_id, live: intent.status === "pending" && intent.expires_ms > this.now }]);
+    }
+    if (sql === ABANDON_CLAIM) {
+      const claim = this.claims.get(p[0] as string);
+      if (claim === undefined || (claim.abandoned_at ?? null) !== null) return ok([], 0);
+      this.patch(claim, { abandoned_at: this.now }, journal);
+      return ok([], 1);
+    }
+    if (sql === norm(LEASE_FINAL_EDIT)) {
+      const [approvalId, leaseMs] = p as [string, number];
+      const d = this.deliveries.get(approvalId);
+      const intent = this.intents.get(approvalId);
+      if (d === undefined || intent === undefined || intent.user_id !== d.user_id || d.finalized_at !== null) return ok();
+      if (!["sent", "rejected", "expired", "failed", "unknown"].includes(intent.status) || (d.next_attempt_at ?? 0) > this.now) return ok();
+      this.patch(d, { attempts: (d.attempts ?? 0) + 1, next_attempt_at: this.now + Number(leaseMs) }, journal);
+      return ok([{ chat_id: d.chat_id, message_id: d.message_id, attempts: d.attempts, outcome: intent.status === "unknown" ? "failed" : intent.status }]);
+    }
+    if (sql === norm(RECORD_FINAL)) {
       const [approvalId, outcome] = p as [string, string];
       const d = this.deliveries.get(approvalId);
-      if (d === undefined || d.finalized_at !== null) return ok();
+      if (d === undefined || d.finalized_at !== null) return ok([], 0);
       this.patch(d, { outcome, finalized_at: this.now }, journal);
-      return ok([{ chat_id: d.chat_id, message_id: d.message_id }]);
+      return ok([], 1);
+    }
+    if (sql === norm(RESCHEDULE_FINAL_EDIT)) {
+      const [approvalId, attempts, ms] = p as [string, number, number];
+      const d = this.deliveries.get(approvalId);
+      if (d === undefined || d.finalized_at !== null || (d.attempts ?? 0) !== attempts) return ok([], 0);
+      this.patch(d, { next_attempt_at: this.now + Number(ms) }, journal);
+      return ok([], 1);
     }
     if (sql.startsWith("SELECT d.user_id, d.telegram_user_id, d.chat_id, d.message_id, d.outcome,")) {
       const [approvalId, chatId, messageId] = p as [string, string, string];
@@ -319,6 +381,8 @@ export class FakeTransport implements TelegramTransport {
   private nextId = 100;
   failSend = false;
   failEdit = false;
+  /** When set, `editMessage` rejects with exactly this (a Bot API error shape), instead of the generic failure. */
+  editError: unknown;
   failAnswer = false;
   /** Report this chat from `sendMessage` instead of the requested one. */
   landInChat: string | undefined;
@@ -330,6 +394,7 @@ export class FakeTransport implements TelegramTransport {
     return { chatId: this.landInChat ?? input.chatId, messageId };
   }
   async editMessage(input: { chatId: string; messageId: string; text: string }) {
+    if (this.editError !== undefined) throw this.editError;
     if (this.failEdit) throw new Error("synthetic edit failure");
     this.edits.push(input);
   }

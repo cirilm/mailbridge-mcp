@@ -79,6 +79,8 @@ describe("requestApproval", () => {
       message_id: sent.messageId,
       outcome: null,
       finalized_at: null,
+      attempts: 0,
+      next_attempt_at: NOW,
     });
   });
 
@@ -436,15 +438,23 @@ describe("requestApproval claims", () => {
 });
 
 describe("finalize", () => {
-  async function delivered() {
+  /** A delivered approval whose intent the core has since moved to `status`. */
+  async function delivered(status = "sent") {
     const h = harness();
     await h.tg.channel.requestApproval(requestFor("ap-1"));
     h.transport.edits.length = 0;
+    h.db.intents.get("ap-1")!.status = status;
     return h;
   }
 
-  it.each(["sent", "rejected", "expired", "failed"] as const)("closes the message as %s and sets outcome and finalized_at together", async (outcome) => {
-    const { db, transport, tg } = await delivered();
+  it.each([
+    ["sent", "sent"],
+    ["rejected", "rejected"],
+    ["expired", "expired"],
+    ["failed", "failed"],
+    ["unknown", "failed"],
+  ] as const)("closes the message of a %s intent as %s and sets outcome and finalized_at together", async (status, outcome) => {
+    const { db, transport, tg } = await delivered(status);
     await tg.channel.finalize("ap-1", outcome);
     const row = db.deliveries.get("ap-1")!;
     expect(row.outcome).toBe(outcome);
@@ -452,8 +462,8 @@ describe("finalize", () => {
     expect(transport.edits).toEqual([{ chatId: OWNER.tg, messageId: row.message_id, text: finalText(outcome, "ap-1") }]);
   });
 
-  it("is idempotent and the first outcome wins", async () => {
-    const { db, transport, tg } = await delivered();
+  it("is idempotent and the stored outcome wins over any later hint", async () => {
+    const { db, transport, tg } = await delivered("sent");
     await tg.channel.finalize("ap-1", "sent");
     await tg.channel.finalize("ap-1", "sent");
     await tg.channel.finalize("ap-1", "failed");
@@ -467,11 +477,14 @@ describe("finalize", () => {
     expect(transport.edits).toHaveLength(0);
   });
 
-  it("keeps the recorded outcome when the edit fails, and reports a fixed error", async () => {
-    const { db, transport, tg } = await delivered();
-    transport.failEdit = true;
-    await expect(tg.channel.finalize("ap-1", "sent")).rejects.toMatchObject({ code: "transport_failed" });
-    expect(db.deliveries.get("ap-1")?.outcome).toBe("sent");
+  it("never edits for an intent that is not terminal, whatever the hint says", async () => {
+    for (const status of ["pending", "approved", "sending"]) {
+      const { db, transport, tg } = await delivered(status);
+      await tg.channel.finalize("ap-1", "sent");
+      await tg.channel.finalize("ap-1", "expired");
+      expect(transport.edits).toHaveLength(0);
+      expect(db.deliveries.get("ap-1")).toMatchObject({ outcome: null, finalized_at: null, attempts: 0 });
+    }
   });
 
   it("rejects an unknown outcome or a malformed id", async () => {
