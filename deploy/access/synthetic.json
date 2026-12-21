@@ -1,0 +1,1241 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "metadata": {
+        "name": "mailbridge-mcp-postgres",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "postgres"
+        }
+      },
+      "spec": {
+        "podSelector": {
+          "matchLabels": {
+            "app.kubernetes.io/instance": "mailbridge-mcp",
+            "app.kubernetes.io/component": "postgres"
+          }
+        },
+        "policyTypes": [
+          "Ingress",
+          "Egress"
+        ],
+        "ingress": [
+          {
+            "from": [
+              {
+                "podSelector": {
+                  "matchLabels": {
+                    "app.kubernetes.io/instance": "mailbridge-mcp",
+                    "app.kubernetes.io/component": "app"
+                  }
+                }
+              },
+              {
+                "podSelector": {
+                  "matchLabels": {
+                    "app.kubernetes.io/instance": "mailbridge-mcp",
+                    "app.kubernetes.io/component": "backup"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "protocol": "TCP",
+                "port": 5432
+              }
+            ]
+          }
+        ],
+        "egress": []
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "metadata": {
+        "name": "mailbridge-mcp-valkey",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "valkey"
+        }
+      },
+      "spec": {
+        "podSelector": {
+          "matchLabels": {
+            "app.kubernetes.io/instance": "mailbridge-mcp",
+            "app.kubernetes.io/component": "valkey"
+          }
+        },
+        "policyTypes": [
+          "Ingress",
+          "Egress"
+        ],
+        "ingress": [
+          {
+            "from": [
+              {
+                "podSelector": {
+                  "matchLabels": {
+                    "app.kubernetes.io/instance": "mailbridge-mcp",
+                    "app.kubernetes.io/component": "app"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "protocol": "TCP",
+                "port": 6379
+              }
+            ]
+          }
+        ],
+        "egress": []
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "metadata": {
+        "name": "mailbridge-mcp-backup",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "backup"
+        }
+      },
+      "spec": {
+        "podSelector": {
+          "matchLabels": {
+            "app.kubernetes.io/instance": "mailbridge-mcp",
+            "app.kubernetes.io/component": "backup"
+          }
+        },
+        "policyTypes": [
+          "Ingress",
+          "Egress"
+        ],
+        "ingress": [],
+        "egress": [
+          {
+            "to": [
+              {
+                "namespaceSelector": {
+                  "matchLabels": {
+                    "kubernetes.io/metadata.name": "test"
+                  }
+                },
+                "podSelector": {
+                  "matchLabels": {
+                    "app": "dns"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "protocol": "TCP",
+                "port": 53
+              },
+              {
+                "protocol": "UDP",
+                "port": 53
+              }
+            ]
+          },
+          {
+            "to": [
+              {
+                "podSelector": {
+                  "matchLabels": {
+                    "app.kubernetes.io/instance": "mailbridge-mcp",
+                    "app.kubernetes.io/component": "postgres"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "protocol": "TCP",
+                "port": 5432
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "metadata": {
+        "name": "mailbridge-mcp-app",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "app"
+        }
+      },
+      "spec": {
+        "podSelector": {
+          "matchLabels": {
+            "app.kubernetes.io/instance": "mailbridge-mcp",
+            "app.kubernetes.io/component": "app"
+          }
+        },
+        "policyTypes": [
+          "Ingress",
+          "Egress"
+        ],
+        "ingress": [
+          {
+            "from": [
+              {
+                "namespaceSelector": {
+                  "matchLabels": {
+                    "kubernetes.io/metadata.name": "test"
+                  }
+                },
+                "podSelector": {
+                  "matchLabels": {
+                    "app": "router"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "protocol": "TCP",
+                "port": 8080
+              }
+            ]
+          }
+        ],
+        "egress": [
+          {
+            "to": [
+              {
+                "namespaceSelector": {
+                  "matchLabels": {
+                    "kubernetes.io/metadata.name": "test"
+                  }
+                },
+                "podSelector": {
+                  "matchLabels": {
+                    "app": "dns"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "protocol": "TCP",
+                "port": 53
+              },
+              {
+                "protocol": "UDP",
+                "port": 53
+              }
+            ]
+          },
+          {
+            "to": [
+              {
+                "podSelector": {
+                  "matchLabels": {
+                    "app.kubernetes.io/instance": "mailbridge-mcp",
+                    "app.kubernetes.io/component": "postgres"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "protocol": "TCP",
+                "port": 5432
+              }
+            ]
+          },
+          {
+            "to": [
+              {
+                "podSelector": {
+                  "matchLabels": {
+                    "app.kubernetes.io/instance": "mailbridge-mcp",
+                    "app.kubernetes.io/component": "valkey"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "protocol": "TCP",
+                "port": 6379
+              }
+            ]
+          },
+          {
+            "to": [
+              {
+                "ipBlock": {
+                  "cidr": "0.0.0.0/0",
+                  "except": [
+                    "0.0.0.0/8",
+                    "10.0.0.0/8",
+                    "100.64.0.0/10",
+                    "127.0.0.0/8",
+                    "169.254.0.0/16",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "198.18.0.0/15",
+                    "224.0.0.0/3"
+                  ]
+                }
+              }
+            ],
+            "ports": [
+              {
+                "protocol": "TCP",
+                "port": 443
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "PersistentVolumeClaim",
+      "metadata": {
+        "name": "mailbridge-mcp-data",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "data"
+        }
+      },
+      "spec": {
+        "accessModes": [
+          "ReadWriteOnce"
+        ],
+        "storageClassName": "test-data",
+        "resources": {
+          "requests": {
+            "storage": "1Gi"
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "PersistentVolumeClaim",
+      "metadata": {
+        "name": "mailbridge-mcp-backup",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "backup"
+        }
+      },
+      "spec": {
+        "accessModes": [
+          "ReadWriteOnce"
+        ],
+        "storageClassName": "test-backup",
+        "resources": {
+          "requests": {
+            "storage": "2Gi"
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "ConfigMap",
+      "metadata": {
+        "namespace": "outlog",
+        "name": "mailbridge-mcp-bootstrap",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "postgres"
+        }
+      },
+      "data": {
+        "bootstrap.sql": "\\getenv pass MAILBRIDGE_PASSWORD\nCREATE ROLE mailbridge LOGIN PASSWORD :'pass';\nALTER DATABASE mailbridge OWNER TO mailbridge;\n"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "mailbridge-mcp-postgres",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "postgres"
+        }
+      },
+      "spec": {
+        "type": "ClusterIP",
+        "selector": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "postgres"
+        },
+        "ports": [
+          {
+            "port": 5432
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": {
+        "name": "mailbridge-mcp-postgres",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "postgres"
+        }
+      },
+      "spec": {
+        "replicas": 1,
+        "strategy": {
+          "type": "Recreate"
+        },
+        "selector": {
+          "matchLabels": {
+            "app.kubernetes.io/instance": "mailbridge-mcp",
+            "app.kubernetes.io/component": "postgres"
+          }
+        },
+        "template": {
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/instance": "mailbridge-mcp",
+              "app.kubernetes.io/component": "postgres"
+            }
+          },
+          "spec": {
+            "automountServiceAccountToken": false,
+            "enableServiceLinks": false,
+            "securityContext": {
+              "runAsNonRoot": true,
+              "runAsUser": 999,
+              "runAsGroup": 999,
+              "fsGroup": 999,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "containers": [
+              {
+                "name": "mailbridge-mcp-postgres",
+                "image": "docker.io/library/postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "readOnlyRootFilesystem": true,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  }
+                },
+                "resources": {
+                  "requests": {
+                    "cpu": "50m",
+                    "memory": "64Mi"
+                  },
+                  "limits": {
+                    "cpu": "1",
+                    "memory": "768Mi"
+                  }
+                },
+                "args": [
+                  "postgres",
+                  "-c",
+                  "log_statement=none",
+                  "-c",
+                  "log_min_error_statement=panic",
+                  "-c",
+                  "log_parameter_max_length_on_error=0"
+                ],
+                "env": [
+                  {
+                    "name": "POSTGRES_DB",
+                    "value": "mailbridge"
+                  },
+                  {
+                    "name": "PGDATA",
+                    "value": "/var/lib/postgresql/data/pgdata"
+                  },
+                  {
+                    "name": "POSTGRES_PASSWORD",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "mailbridge-mcp-postgres",
+                        "key": "POSTGRES_PASSWORD"
+                      }
+                    }
+                  },
+                  {
+                    "name": "MAILBRIDGE_PASSWORD",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "mailbridge-mcp-postgres",
+                        "key": "MAILBRIDGE_PASSWORD"
+                      }
+                    }
+                  }
+                ],
+                "volumeMounts": [
+                  {
+                    "name": "data",
+                    "mountPath": "/var/lib/postgresql/data",
+                    "readOnly": false
+                  },
+                  {
+                    "name": "socket",
+                    "mountPath": "/var/run/postgresql",
+                    "readOnly": false
+                  },
+                  {
+                    "name": "tmp",
+                    "mountPath": "/tmp",
+                    "readOnly": false
+                  },
+                  {
+                    "name": "bootstrap",
+                    "mountPath": "/docker-entrypoint-initdb.d",
+                    "readOnly": true
+                  }
+                ],
+                "startupProbe": {
+                  "exec": {
+                    "command": [
+                      "pg_isready",
+                      "-h",
+                      "127.0.0.1",
+                      "-U",
+                      "postgres",
+                      "-d",
+                      "mailbridge"
+                    ]
+                  },
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 3,
+                  "failureThreshold": 120
+                },
+                "readinessProbe": {
+                  "exec": {
+                    "command": [
+                      "pg_isready",
+                      "-h",
+                      "127.0.0.1",
+                      "-U",
+                      "postgres",
+                      "-d",
+                      "mailbridge"
+                    ]
+                  },
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 3
+                },
+                "livenessProbe": {
+                  "exec": {
+                    "command": [
+                      "pg_isready",
+                      "-h",
+                      "127.0.0.1",
+                      "-U",
+                      "postgres",
+                      "-d",
+                      "mailbridge"
+                    ]
+                  },
+                  "periodSeconds": 20,
+                  "timeoutSeconds": 5,
+                  "failureThreshold": 6
+                }
+              }
+            ],
+            "volumes": [
+              {
+                "name": "data",
+                "persistentVolumeClaim": {
+                  "claimName": "mailbridge-mcp-data"
+                }
+              },
+              {
+                "name": "socket",
+                "emptyDir": {
+                  "sizeLimit": "64Mi"
+                }
+              },
+              {
+                "name": "tmp",
+                "emptyDir": {
+                  "sizeLimit": "64Mi"
+                }
+              },
+              {
+                "name": "bootstrap",
+                "configMap": {
+                  "name": "mailbridge-mcp-bootstrap"
+                }
+              }
+            ],
+            "terminationGracePeriodSeconds": 90
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "batch/v1",
+      "kind": "CronJob",
+      "metadata": {
+        "name": "mailbridge-mcp-backup",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "backup"
+        }
+      },
+      "spec": {
+        "schedule": "23 2 * * *",
+        "timeZone": "Etc/UTC",
+        "concurrencyPolicy": "Forbid",
+        "startingDeadlineSeconds": 3600,
+        "successfulJobsHistoryLimit": 2,
+        "failedJobsHistoryLimit": 3,
+        "jobTemplate": {
+          "spec": {
+            "backoffLimit": 1,
+            "activeDeadlineSeconds": 7200,
+            "template": {
+              "metadata": {
+                "labels": {
+                  "app.kubernetes.io/instance": "mailbridge-mcp",
+                  "app.kubernetes.io/component": "backup"
+                }
+              },
+              "spec": {
+                "automountServiceAccountToken": false,
+                "enableServiceLinks": false,
+                "securityContext": {
+                  "runAsNonRoot": true,
+                  "runAsUser": 999,
+                  "runAsGroup": 999,
+                  "fsGroup": 999,
+                  "seccompProfile": {
+                    "type": "RuntimeDefault"
+                  }
+                },
+                "containers": [
+                  {
+                    "name": "mailbridge-mcp-backup",
+                    "image": "docker.io/library/postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "securityContext": {
+                      "allowPrivilegeEscalation": false,
+                      "readOnlyRootFilesystem": true,
+                      "capabilities": {
+                        "drop": [
+                          "ALL"
+                        ]
+                      }
+                    },
+                    "resources": {
+                      "requests": {
+                        "cpu": "50m",
+                        "memory": "64Mi"
+                      },
+                      "limits": {
+                        "cpu": "1",
+                        "memory": "512Mi"
+                      }
+                    },
+                    "command": [
+                      "sh",
+                      "-ec",
+                      "set -eu\nexec 2>/dev/null\numask 077\ncd /backup\narchive=\"mailbridge-$(date -u +%Y%m%dT%H%M%SZ).dump\"\ntrap 'rm -f .partial' EXIT\npg_dump -Fc -f .partial\npg_restore --file=/dev/null .partial\nmv .partial \"$archive\"\n# Keep the latest 14 successful dumps, even after long outages.\nset -- mailbridge-????????T??????Z.dump\nwhile [ \"$#\" -gt 14 ]; do\n  rm -- \"$1\"\n  shift\ndone"
+                    ],
+                    "env": [
+                      {
+                        "name": "PGHOST",
+                        "value": "mailbridge-mcp-postgres"
+                      },
+                      {
+                        "name": "PGDATABASE",
+                        "value": "mailbridge"
+                      },
+                      {
+                        "name": "PGUSER",
+                        "value": "mailbridge"
+                      },
+                      {
+                        "name": "PGPASSWORD",
+                        "valueFrom": {
+                          "secretKeyRef": {
+                            "name": "mailbridge-mcp-postgres",
+                            "key": "MAILBRIDGE_PASSWORD"
+                          }
+                        }
+                      },
+                      {
+                        "name": "LC_ALL",
+                        "value": "C"
+                      }
+                    ],
+                    "volumeMounts": [
+                      {
+                        "name": "backup",
+                        "mountPath": "/backup",
+                        "readOnly": false
+                      },
+                      {
+                        "name": "tmp",
+                        "mountPath": "/tmp",
+                        "readOnly": false
+                      }
+                    ]
+                  }
+                ],
+                "volumes": [
+                  {
+                    "name": "backup",
+                    "persistentVolumeClaim": {
+                      "claimName": "mailbridge-mcp-backup"
+                    }
+                  },
+                  {
+                    "name": "tmp",
+                    "emptyDir": {
+                      "sizeLimit": "64Mi"
+                    }
+                  }
+                ],
+                "restartPolicy": "Never"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "mailbridge-mcp-valkey",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "valkey"
+        }
+      },
+      "spec": {
+        "type": "ClusterIP",
+        "selector": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "valkey"
+        },
+        "ports": [
+          {
+            "port": 6379
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": {
+        "name": "mailbridge-mcp-valkey",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "valkey"
+        }
+      },
+      "spec": {
+        "replicas": 1,
+        "strategy": {
+          "type": "Recreate"
+        },
+        "selector": {
+          "matchLabels": {
+            "app.kubernetes.io/instance": "mailbridge-mcp",
+            "app.kubernetes.io/component": "valkey"
+          }
+        },
+        "template": {
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/instance": "mailbridge-mcp",
+              "app.kubernetes.io/component": "valkey"
+            }
+          },
+          "spec": {
+            "automountServiceAccountToken": false,
+            "enableServiceLinks": false,
+            "securityContext": {
+              "runAsNonRoot": true,
+              "runAsUser": 999,
+              "runAsGroup": 999,
+              "fsGroup": 999,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "containers": [
+              {
+                "name": "mailbridge-mcp-valkey",
+                "image": "docker.io/valkey/valkey@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "readOnlyRootFilesystem": true,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  }
+                },
+                "resources": {
+                  "requests": {
+                    "cpu": "50m",
+                    "memory": "64Mi"
+                  },
+                  "limits": {
+                    "cpu": "1",
+                    "memory": "256Mi"
+                  }
+                },
+                "command": [
+                  "valkey-server",
+                  "--aclfile",
+                  "/auth/users.acl",
+                  "--save",
+                  "",
+                  "--appendonly",
+                  "no",
+                  "--maxmemory",
+                  "160mb",
+                  "--maxmemory-policy",
+                  "noeviction"
+                ],
+                "volumeMounts": [
+                  {
+                    "name": "auth",
+                    "mountPath": "/auth",
+                    "readOnly": true
+                  },
+                  {
+                    "name": "data",
+                    "mountPath": "/data",
+                    "readOnly": false
+                  }
+                ],
+                "env": [
+                  {
+                    "name": "VALKEYCLI_AUTH",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "mailbridge-mcp-valkey",
+                        "key": "VALKEYCLI_AUTH"
+                      }
+                    }
+                  }
+                ],
+                "startupProbe": {
+                  "exec": {
+                    "command": [
+                      "sh",
+                      "-ec",
+                      "test -n \"$VALKEYCLI_AUTH\"\nreply=$(REDISCLI_AUTH=\"$VALKEYCLI_AUTH\" valkey-cli ping)\ntest \"$reply\" = PONG\nunset REDISCLI_AUTH VALKEYCLI_AUTH\nreply=$(valkey-cli ping)\ncase \"$reply\" in NOAUTH*) exit 0;; *) exit 1;; esac"
+                    ]
+                  },
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 3,
+                  "failureThreshold": 120
+                },
+                "readinessProbe": {
+                  "exec": {
+                    "command": [
+                      "sh",
+                      "-ec",
+                      "test -n \"$VALKEYCLI_AUTH\"\nreply=$(REDISCLI_AUTH=\"$VALKEYCLI_AUTH\" valkey-cli ping)\ntest \"$reply\" = PONG\nunset REDISCLI_AUTH VALKEYCLI_AUTH\nreply=$(valkey-cli ping)\ncase \"$reply\" in NOAUTH*) exit 0;; *) exit 1;; esac"
+                    ]
+                  },
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 3
+                },
+                "livenessProbe": {
+                  "exec": {
+                    "command": [
+                      "sh",
+                      "-ec",
+                      "test -n \"$VALKEYCLI_AUTH\"\nreply=$(REDISCLI_AUTH=\"$VALKEYCLI_AUTH\" valkey-cli ping)\ntest \"$reply\" = PONG\nunset REDISCLI_AUTH VALKEYCLI_AUTH\nreply=$(valkey-cli ping)\ncase \"$reply\" in NOAUTH*) exit 0;; *) exit 1;; esac"
+                    ]
+                  },
+                  "periodSeconds": 20,
+                  "timeoutSeconds": 5,
+                  "failureThreshold": 6
+                }
+              }
+            ],
+            "volumes": [
+              {
+                "name": "auth",
+                "secret": {
+                  "secretName": "mailbridge-mcp-valkey",
+                  "defaultMode": 288,
+                  "items": [
+                    {
+                      "key": "users.acl",
+                      "path": "users.acl"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "data",
+                "emptyDir": {
+                  "sizeLimit": "64Mi"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "mailbridge-mcp-app",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "app"
+        }
+      },
+      "spec": {
+        "type": "ClusterIP",
+        "selector": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "app"
+        },
+        "ports": [
+          {
+            "port": 8080
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": {
+        "name": "mailbridge-mcp-app",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "app"
+        }
+      },
+      "spec": {
+        "replicas": 1,
+        "strategy": {
+          "type": "Recreate"
+        },
+        "selector": {
+          "matchLabels": {
+            "app.kubernetes.io/instance": "mailbridge-mcp",
+            "app.kubernetes.io/component": "app"
+          }
+        },
+        "template": {
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/instance": "mailbridge-mcp",
+              "app.kubernetes.io/component": "app"
+            }
+          },
+          "spec": {
+            "automountServiceAccountToken": false,
+            "enableServiceLinks": false,
+            "securityContext": {
+              "runAsNonRoot": true,
+              "runAsUser": 1000,
+              "runAsGroup": 1000,
+              "fsGroup": 1000,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "containers": [
+              {
+                "name": "mailbridge-mcp-app",
+                "image": "ghcr.io/cirilm/mailbridge-mcp@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "readOnlyRootFilesystem": true,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  }
+                },
+                "resources": {
+                  "requests": {
+                    "cpu": "50m",
+                    "memory": "128Mi"
+                  },
+                  "limits": {
+                    "cpu": "1",
+                    "memory": "512Mi"
+                  }
+                },
+                "command": [
+                  "node",
+                  "dist/index.js"
+                ],
+                "env": [
+                  {
+                    "name": "AUTH_MODE",
+                    "value": "private"
+                  },
+                  {
+                    "name": "PUBLIC_URL",
+                    "value": "https://mailbridge.outlog.eu"
+                  },
+                  {
+                    "name": "PORT",
+                    "value": "8080"
+                  },
+                  {
+                    "name": "LOG_LEVEL",
+                    "value": "warn"
+                  },
+                  {
+                    "name": "TELEGRAM_APPROVALS_ENABLED",
+                    "value": "true"
+                  },
+                  {
+                    "name": "SIGNUP_ENABLED",
+                    "value": "false"
+                  },
+                  {
+                    "name": "ORGANIZE_ENABLED",
+                    "value": "false"
+                  },
+                  {
+                    "name": "NOTIFICATIONS_ENABLED",
+                    "value": "false"
+                  },
+                  {
+                    "name": "GOOGLE_PUBSUB_ENABLED",
+                    "value": "false"
+                  },
+                  {
+                    "name": "MICROSOFT_WEBHOOK_ENABLED",
+                    "value": "false"
+                  },
+                  {
+                    "name": "IMAP_ENABLED",
+                    "value": "false"
+                  },
+                  {
+                    "name": "OCR_ENABLED",
+                    "value": "false"
+                  },
+                  {
+                    "name": "ATTACHMENT_LINKS_ENABLED",
+                    "value": "false"
+                  },
+                  {
+                    "name": "DATABASE_URL",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "mailbridge-mcp-app",
+                        "key": "DATABASE_URL"
+                      }
+                    }
+                  },
+                  {
+                    "name": "REDIS_URL",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "mailbridge-mcp-app",
+                        "key": "REDIS_URL"
+                      }
+                    }
+                  },
+                  {
+                    "name": "MASTER_KEY",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "mailbridge-mcp-master",
+                        "key": "MASTER_KEY"
+                      }
+                    }
+                  },
+                  {
+                    "name": "TELEGRAM_BOT_TOKEN",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "mailbridge-mcp-telegram",
+                        "key": "TELEGRAM_BOT_TOKEN"
+                      }
+                    }
+                  },
+                  {
+                    "name": "TELEGRAM_WEBHOOK_SECRET",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "mailbridge-mcp-telegram",
+                        "key": "TELEGRAM_WEBHOOK_SECRET"
+                      }
+                    }
+                  },
+                  {
+                    "name": "TELEGRAM_BOT_USERNAME",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "mailbridge-mcp-telegram",
+                        "key": "TELEGRAM_BOT_USERNAME"
+                      }
+                    }
+                  }
+                ],
+                "startupProbe": {
+                  "httpGet": {
+                    "path": "/healthz",
+                    "port": 8080
+                  },
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 3,
+                  "failureThreshold": 120
+                },
+                "readinessProbe": {
+                  "httpGet": {
+                    "path": "/healthz",
+                    "port": 8080
+                  },
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 3
+                },
+                "livenessProbe": {
+                  "httpGet": {
+                    "path": "/healthz",
+                    "port": 8080
+                  },
+                  "periodSeconds": 20,
+                  "timeoutSeconds": 5,
+                  "failureThreshold": 6
+                }
+              }
+            ],
+            "volumes": [],
+            "initContainers": [
+              {
+                "name": "mailbridge-mcp-migrate",
+                "image": "ghcr.io/cirilm/mailbridge-mcp@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "readOnlyRootFilesystem": true,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  }
+                },
+                "resources": {
+                  "requests": {
+                    "cpu": "50m",
+                    "memory": "64Mi"
+                  },
+                  "limits": {
+                    "cpu": "1",
+                    "memory": "384Mi"
+                  }
+                },
+                "command": [
+                  "sh",
+                  "-ec",
+                  "exec node dist/db/migrate.js >/dev/null 2>&1"
+                ],
+                "env": [
+                  {
+                    "name": "DATABASE_URL",
+                    "valueFrom": {
+                      "secretKeyRef": {
+                        "name": "mailbridge-mcp-app",
+                        "key": "DATABASE_URL"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "Ingress",
+      "metadata": {
+        "name": "mailbridge-mcp-webhook",
+        "namespace": "outlog",
+        "labels": {
+          "app.kubernetes.io/instance": "mailbridge-mcp",
+          "app.kubernetes.io/component": "webhook"
+        },
+        "annotations": {
+          "cert-manager.io/cluster-issuer": "letsencrypt-prod",
+          "traefik.ingress.kubernetes.io/router.entrypoints": "https",
+          "traefik.ingress.kubernetes.io/router.tls": "true"
+        }
+      },
+      "spec": {
+        "ingressClassName": "traefik",
+        "tls": [
+          {
+            "hosts": [
+              "mailbridge.outlog.eu"
+            ],
+            "secretName": "mailbridge-mcp-tls"
+          }
+        ],
+        "rules": [
+          {
+            "host": "mailbridge.outlog.eu",
+            "http": {
+              "paths": [
+                {
+                  "path": "/telegram/webhook",
+                  "pathType": "Exact",
+                  "backend": {
+                    "service": {
+                      "name": "mailbridge-mcp-app",
+                      "port": {
+                        "number": 8080
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
