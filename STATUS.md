@@ -11,6 +11,8 @@ Gmail and Graph writes and Telegram approvals have synthetic provider coverage o
 
 ## What works in the code
 
+- [Public mode](docs/self-hosting.md) supports scoped federated access, optional OIDC signup and durable quotas. Private SQL tokens support partial grants. Existing users remain unlinked. Verification used a synthetic issuer, JWKS and Valkey doubles with disposable PostgreSQL. Live federation, key rotation, proxy limits and the Valkey counter script remain unverified.
+
 - The [HTTP application](src/app.ts) exposes `/healthz`, a stateless `/mcp` endpoint with bearer-token
   authentication, `/oauth/*` onboarding and the optional `/telegram/webhook` route. It is built from injected collaborators and has no import side
   effects; [src/index.ts](src/index.ts) starts the server through [the runtime](src/runtime.ts). Each request builds its
@@ -90,7 +92,7 @@ Gmail and Graph writes and Telegram approvals have synthetic provider coverage o
 
 | Area | Current limitation | Next step |
 | --- | --- | --- |
-| Onboarding | Operators provision MCP tokens in SQL. Consent and forced refresh passed live for both providers. | Verify reconnect and revocation with each provider. |
+| Onboarding | Private operators can provision SQL tokens. Public federation needs live validation. Consent and forced refresh passed live for both providers. | Verify reconnect and revocation with each provider. |
 | Search and retrieval | Gmail search metadata is heuristic (see above). Live IMAP interoperability is unverified. Gmail shared mailboxes are not supported. | Confirm the heuristics live, test IMAP servers and add shared Gmail access. |
 | Attachments | Local HTTPS storage passed. Link expiry was observed. Automatic object expiry was not observed. | Verify lifecycle deletion and prefix-specific permissions on the intended storage service. |
 | Drafts | Inline and owned source files only. | Verify provider-specific MIME and threading behavior live. |
@@ -107,7 +109,7 @@ then verify reconnect and revocation with both providers.
 ### Local approval integration
 
 [Loopback tests](test/runtime-postgres.test.ts) drive a real MCP client and authenticated webhook through the
-runtime on disposable PostgreSQL through migration 005. Gmail, IMAP, SMTP and Telegram responses are simulated.
+runtime on disposable PostgreSQL through migration 007. Gmail, IMAP, SMTP and Telegram responses are simulated.
 Checks cover private binding, a wrong message, concurrent approval and rejection, unchanged and changed drafts,
 expiry, uncertain submission and a failed final edit recovered after restart. Live bot registration, write consent
 and actual mail submission remain unverified.

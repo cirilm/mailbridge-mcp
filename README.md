@@ -57,7 +57,9 @@ npm ci
 
 ### Users and MCP tokens
 
-MCP clients and the onboarding endpoints authenticate with a static bearer token. Tokens are stored as SHA-256 hashes in
+For public access, follow the [self-hosting guide](docs/self-hosting.md) to configure an external issuer, optional signup and quotas. See [tool authorization](docs/tools.md#authorization) for scopes. Mailbox starts always require a bearer token with `connect`.
+
+Private installations default to SQL bearer authentication. Tokens are stored as SHA-256 hashes in
 `mcp_tokens`; there is no CLI to create one yet, so an operator adds a user and a token row by hand in the dedicated
 database. Generate a random 64-character hex token in your password manager and keep it only there; MailBridge stores
 the hash. Compute the hash with a hidden prompt so the token is never displayed, never an argument and never in your
@@ -117,7 +119,7 @@ whose refresh token was rejected shows `status: "reauth_required"` and is reconn
 
 ### Write consent
 
-Apply all migrations through 004 before starting the server, including when Telegram is off. Connect the mailbox normally, then repeat the authenticated `POST /oauth/{provider}/start` with the existing `account_id` and `write_access` set to `"draft"` or `"send"` in the JSON body. Include the same tenant GUID for Microsoft. Complete the new browser consent with the same mailbox. A successful read-only reconnect clears both local write grants. Draft consent grants only `draft`, even after earlier send consent. Send consent grants both `draft` and `send`. The send policy survives reconnects. `list_accounts` shows that policy and mailbox status but omits grants.
+Apply all migrations through 007 before starting the server, including when Telegram is off. Connect the mailbox normally, then repeat the authenticated `POST /oauth/{provider}/start` with the existing `account_id` and `write_access` set to `"draft"` or `"send"` in the JSON body. Include the same tenant GUID for Microsoft. Complete the new browser consent with the same mailbox. A successful read-only reconnect clears both local write grants. Draft consent grants only `draft`, even after earlier send consent. Send consent grants both `draft` and `send`. The send policy survives reconnects. `list_accounts` shows that policy and mailbox status but omits grants.
 
 Gmail adds `gmail.compose`, which also permits sending at Google. MailBridge grants local send access only when explicitly requested. Microsoft requests `Mail.ReadWrite` in place of `Mail.Read` and adds `Mail.Send` for sending. The callback verifies granted scopes and immutable mailbox identity. Refresh can only reduce write access. Missing scope evidence on refresh clears write grants.
 
@@ -193,7 +195,7 @@ bucket: treat the bucket with the same care as the mailbox.
   Use `get_attachment.size_bytes` for the actual file size.
 - Draft, send and Telegram tests use simulated providers. Graph has a residual edit race between final version check and submission.
 - One own mailbox per onboarding; no shared mailboxes through onboarding. IMAP requires separate operator provisioning.
-- Static bearer tokens (no OAuth 2.1 for MCP clients yet) and no token-management CLI.
+- Public mode requires an external issuer. Private SQL tokens have no management CLI.
 - Google refresh tokens in *Testing* status expire after seven days; tenants can revoke or restrict consent at any time.
   Then `auth_expired` is returned and the mailbox has to be reconnected.
 - Link mode needs an HTTPS S3-compatible service. The bundled `minio` service is plain HTTP and cannot be used for it.
@@ -205,7 +207,7 @@ bucket: treat the bucket with the same care as the mailbox.
 | P0 | Read path: search, get message, get attachment for M365 and Gmail; onboarding; file store with text extraction |
 | P1 | Write path: drafts, send with Telegram approval, audit, rate limits |
 | P2 | IMAP/SMTP adapter, OCR for scanned attachments |
-| P3 | Public instance: sign-up, OAuth 2.1 for MCP clients, quotas, self-hosting guide |
+| P3 | [Federated MCP access, optional signup and quotas](docs/self-hosting.md) with synthetic verification |
 | P4 | New-mail notifications, folders/labels, move/archive |
 
 ## Contributing
