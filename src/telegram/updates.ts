@@ -1,0 +1,273 @@
+import type { ApprovalDecisionSink, TelegramBindingService } from "./approval.js";
+import { CALLBACK_DATA, type DeliveryUi } from "./channel.js";
+import { TELEGRAM_ID, bounded } from "./errors.js";
+import type { FinalOutcome } from "./format.js";
+import type { PgPool } from "./pg.js";
+import type { TelegramTransport } from "./transport.js";
+import { BINDING_CODE } from "./binding.js";
+
+export const DEFAULT_HANDLING_TIMEOUT_MS = 12_000;
+const SEEN_LIMIT = 512;
+
+/** Fixed user-facing texts. None repeats anything the sender supplied. */
+const TEXT = {
+  invalid: "This request is not valid.",
+  notProcessed: "This request could not be processed. It may have expired or already been handled.",
+  stillProcessing: "Still processing. Check the message in a moment.",
+  approved: "Approved. Sending…",
+  rejected: "Rejected.",
+  alreadyApproved: "Already approved. Waiting for the send result.",
+  expired: "This request has expired.",
+  done: "This request has already been handled.",
+  startHelp: "To connect this chat, open the connection link that MailBridge showed you.",
+  bound: "Telegram is connected. Send approvals will appear here.",
+  bindInvalid: "This link is invalid or has expired. Request a new one in MailBridge.",
+  bindFailed: "Could not connect right now. Please try again.",
+} as const;
+
+export interface UpdateHandlerDeps {
+  pool: PgPool;
+  transport: TelegramTransport;
+  sink: ApprovalDecisionSink;
+  binding: TelegramBindingService;
+  ui: DeliveryUi;
+  /** The bot's username without `@`; a `/start@name` suffix is accepted only when it matches. */
+  botUsername?: string;
+  handlingTimeoutMs?: number;
+  transportTimeoutMs: number;
+  log: { warn(fields: Record<string, unknown>, msg: string): void };
+}
+
+type Json = Record<string, unknown>;
+
+function obj(value: unknown): Json | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Json) : undefined;
+}
+
+function tgId(value: unknown): string | undefined {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) return undefined;
+  return String(value);
+}
+
+interface Sender {
+  userId: string;
+  chatId: string;
+  chatType: string;
+  messageId: string;
+}
+
+/** Reads `from`, the message and its chat. Anything missing, a bot, or not canonical makes it undefined. */
+function sender(from: unknown, message: unknown): Sender | undefined {
+  const f = obj(from);
+  const m = obj(message);
+  const chat = obj(m?.chat);
+  if (f === undefined || m === undefined || chat === undefined) return undefined;
+  const userId = tgId(f.id);
+  const chatId = tgId(chat.id);
+  const messageId = tgId(m.message_id);
+  if (f.is_bot === true || userId === undefined || chatId === undefined || messageId === undefined) return undefined;
+  if (typeof chat.type !== "string") return undefined;
+  return { userId, chatId, chatType: chat.type, messageId };
+}
+
+interface DeliveryRow {
+  user_id: string;
+  telegram_user_id: string;
+  chat_id: string;
+  message_id: string;
+  outcome: FinalOutcome | null;
+  bound_user_id: string | null;
+  bound_chat_id: string | null;
+  status: string;
+  expired: boolean;
+}
+
+function outcomeOf(status: string): FinalOutcome | undefined {
+  switch (status) {
+    case "sent":
+    case "rejected":
+    case "expired":
+    case "failed":
+      return status;
+    case "unknown":
+      return "failed";
+    default:
+      return undefined;
+  }
+}
+
+function outcomeNote(outcome: FinalOutcome): string {
+  return outcome === "expired" ? TEXT.expired : TEXT.done;
+}
+
+/**
+ * Handles parsed Telegram updates: `/start <code>` in a private chat and the two approval buttons. It never
+ * throws, installs nothing and polls nothing; the webhook handler (or a caller's own bot) feeds it updates.
+ *
+ * A button press is honoured only when the delivery recorded for that exact message (approval, owner, chat,
+ * message and Telegram sender) matches the callback and the owner's current private binding. Every mismatch is
+ * answered with the same fixed text, so nothing reveals whether an approval exists. The decision sink then
+ * rechecks all of it again inside its own transaction. Handling is time-bounded: after the deadline the
+ * callback gets a single "still processing" answer, and a late result is not answered twice.
+ */
+export function createUpdateHandler(deps: UpdateHandlerDeps): (update: unknown) => Promise<void> {
+  const timeoutMs = deps.handlingTimeoutMs ?? DEFAULT_HANDLING_TIMEOUT_MS;
+  const seen = new Set<number>();
+
+  const reply = async (chatId: string, text: string): Promise<void> => {
+    try {
+      await bounded(deps.transport.sendMessage({ chatId, text }), deps.transportTimeoutMs);
+    } catch {
+      deps.log.warn({}, "telegram reply failed");
+    }
+  };
+
+  async function onStart(update: Json): Promise<void> {
+    const message = obj(update.message);
+    const who = sender(message?.from, message);
+    if (who === undefined || who.chatType !== "private" || who.userId !== who.chatId) return;
+    const text = message?.text;
+    if (typeof text !== "string" || text.length > 128) return;
+    const match = /^\/start(?:@([A-Za-z0-9_]{1,64}))?(?: +([A-Za-z0-9_-]{1,64}))?$/.exec(text);
+    if (match === null) return;
+    const [, atName, payload] = match;
+    if (atName !== undefined && atName.toLowerCase() !== deps.botUsername?.toLowerCase()) return;
+    if (payload === undefined) {
+      await reply(who.chatId, TEXT.startHelp);
+      return;
+    }
+    if (!BINDING_CODE.test(payload)) {
+      await reply(who.chatId, TEXT.bindInvalid);
+      return;
+    }
+    try {
+      const result = await deps.binding.consume(payload, { userId: who.userId, chatId: who.chatId, chatType: who.chatType });
+      await reply(who.chatId, result === "bound" ? TEXT.bound : TEXT.bindInvalid);
+    } catch {
+      deps.log.warn({}, "telegram binding failed");
+      await reply(who.chatId, TEXT.bindFailed);
+    }
+  }
+
+  async function onCallback(query: Json): Promise<void> {
+    const queryId = query.id;
+    if (typeof queryId !== "string" || queryId === "" || queryId.length > 256) return;
+    let answered = false;
+    const answer = async (text: string): Promise<void> => {
+      if (answered) return;
+      answered = true;
+      try {
+        await bounded(deps.transport.answerCallback({ callbackQueryId: queryId, text }), deps.transportTimeoutMs);
+      } catch {
+        deps.log.warn({}, "telegram callback answer failed");
+      }
+    };
+
+    const body = async (): Promise<void> => {
+      const who = sender(query.from, query.message);
+      const data = typeof query.data === "string" ? CALLBACK_DATA.exec(query.data) : null;
+      if (
+        who === undefined ||
+        data === null ||
+        who.chatType !== "private" ||
+        who.userId !== who.chatId ||
+        !TELEGRAM_ID.test(who.messageId)
+      ) {
+        await answer(TEXT.invalid);
+        return;
+      }
+      const decision = data[1] === "a" ? "approve" : "reject";
+      const approvalId = data[2] as string;
+
+      const found = await deps.pool.query<DeliveryRow>(
+        `SELECT d.user_id, d.telegram_user_id, d.chat_id, d.message_id, d.outcome,
+                u.telegram_user_id AS bound_user_id, u.telegram_chat AS bound_chat_id,
+                s.status, (s.expires_at <= clock_timestamp()) AS expired
+         FROM telegram_deliveries d
+         JOIN users u ON u.user_id = d.user_id
+         JOIN send_intents s ON s.approval_id = d.approval_id AND s.user_id = d.user_id
+         WHERE d.approval_id = $1 AND d.chat_id = $2 AND d.message_id = $3`,
+        [approvalId, who.chatId, who.messageId],
+      );
+      const row = found.rows[0];
+      if (
+        row === undefined ||
+        row.chat_id !== who.chatId ||
+        row.message_id !== who.messageId ||
+        row.telegram_user_id !== who.userId ||
+        row.bound_user_id !== who.userId ||
+        row.bound_chat_id !== who.chatId
+      ) {
+        await answer(TEXT.invalid);
+        return;
+      }
+      const delivery = { chatId: row.chat_id, messageId: row.message_id };
+
+      // Already closed, or closed in the database but the message still shows buttons: repair, never decide.
+      const closed = row.outcome ?? outcomeOf(row.status);
+      if (closed !== undefined) {
+        await answer(outcomeNote(closed));
+        if (row.outcome === null) await deps.ui.finalize(approvalId, closed).catch(() => undefined);
+        else await deps.ui.showFinal(approvalId, delivery, closed);
+        return;
+      }
+      if (row.status === "approved" || row.status === "sending") {
+        await answer(TEXT.alreadyApproved);
+        await deps.ui.showDecided(approvalId, delivery);
+        return;
+      }
+      if (row.expired) {
+        await answer(TEXT.expired);
+        await deps.ui.finalize(approvalId, "expired").catch(() => undefined);
+        return;
+      }
+
+      try {
+        await deps.sink.onDecision({
+          approvalId,
+          decision,
+          telegramUserId: who.userId,
+          chatId: who.chatId,
+          messageId: who.messageId,
+        });
+      } catch {
+        await answer(TEXT.notProcessed);
+        return;
+      }
+      await answer(decision === "approve" ? TEXT.approved : TEXT.rejected);
+      if (decision === "approve") await deps.ui.showDecided(approvalId, delivery);
+      else await deps.ui.finalize(approvalId, "rejected").catch(() => undefined);
+    };
+
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<"late">((resolve) => {
+      timer = setTimeout(() => resolve("late"), timeoutMs);
+    });
+    const work = body().catch(async () => {
+      deps.log.warn({}, "telegram callback failed");
+      await answer(TEXT.notProcessed);
+    });
+    try {
+      if ((await Promise.race([work.then(() => "done" as const), deadline])) === "late") await answer(TEXT.stillProcessing);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return async function handleUpdate(raw: unknown): Promise<void> {
+    const update = obj(raw);
+    if (update === undefined) return;
+    const updateId = update.update_id;
+    if (typeof updateId === "number" && Number.isSafeInteger(updateId)) {
+      if (seen.has(updateId)) return;
+      seen.add(updateId);
+      if (seen.size > SEEN_LIMIT) seen.delete(seen.values().next().value as number);
+    }
+    try {
+      if (obj(update.callback_query) !== undefined) await onCallback(update.callback_query as Json);
+      else if (obj(update.message) !== undefined) await onStart(update);
+    } catch {
+      deps.log.warn({}, "telegram update failed");
+    }
+  };
+}
