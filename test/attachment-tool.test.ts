@@ -12,6 +12,7 @@ import { ImapAdapter } from "../src/adapters/imap.js";
 import { M365Adapter } from "../src/adapters/m365.js";
 import type { FetchFn } from "../src/adapters/read.js";
 import type { Account, AdapterCredentials, AttachmentContent, MailAdapter, Provider } from "../src/adapters/types.js";
+import { OcrError, resolveOcrLimits, type OcrService } from "../src/attachments/ocr.js";
 import type { AttachmentStorage } from "../src/attachments/storage.js";
 import type { AttachmentToolOptions } from "../src/tools/attachment.js";
 import { type ToolContext } from "../src/tools/index.js";
@@ -1007,5 +1008,79 @@ describe("with the real Gmail and Graph adapters", () => {
     const h = await harness({ accounts: [account("m1", "m365")], adapters: { m365: new M365Adapter({ fetchImpl }) } });
     const r = await h.call({ message_id: "m1:AAMkMsg_1=", attachment_id: "AAMkAttach_1=" });
     expect(r.data).toEqual({ error: "unsupported_content", message: new AdapterError("unsupported_content").message });
+  });
+});
+
+describe("explicit offline OCR", () => {
+  const request = base({ mode: "ocr", max_bytes: 2 });
+  function service() {
+    return {
+      limits: resolveOcrLimits({ maxInputBytes: 10 }),
+      status: vi.fn(async () => ({ ready: true, missing: [] as string[] })),
+      recognize: vi.fn<OcrService["recognize"]>(async () => ({
+        text: "hi", textBytes: 2, pagesProcessed: 1, pagesTotal: 2, truncated: true, languages: ["eng"], format: "pdf",
+      })),
+    };
+  }
+  it("checks availability before fetch and ownership before readiness", async () => {
+    const off = await harness();
+    expect((await off.call(request)).data.error).toBe("not_implemented");
+    expect(off.getAttachment).not.toHaveBeenCalled();
+    const ocr = service();
+    ocr.status.mockResolvedValue({ ready: false, missing: ["tesseract"] });
+    const h = await harness({ attachments: { ocr } });
+    expect((await h.call({ ...request, message_id: "other:m" })).data.error).toBe("not_found");
+    expect(ocr.status).not.toHaveBeenCalled();
+    expect((await h.call(request)).data.error).toBe("provider_error");
+    expect(h.getAttachment).not.toHaveBeenCalled();
+    expect(h.audit()).toContain("acct1:get_attachment:error:provider_error");
+  });
+  it("fetches whole bytes independently of output, never uploads or caches, and audits each result", async () => {
+    const ocr = service();
+    const storage = fakeStorage();
+    const h = await harness({ attachments: { ocr, link: { storage } } });
+    for (let n = 0; n < 2; n++) {
+      const r = await h.call(request);
+      expect(r.data).toMatchObject({ text: "hi", text_bytes: 2, untrusted: true, notice: expect.any(String),
+        pages_processed: 1, pages_total: 2, truncated: true });
+      expect(r.data.download_url).toBeUndefined();
+    }
+    expect(storage.puts).toEqual([]);
+    expect(h.getAttachment).toHaveBeenCalledWith(expect.anything(), expect.anything(), "msg1", ATT,
+      expect.objectContaining({ maxBytes: 10 }));
+    expect(ocr.recognize).toHaveBeenCalledTimes(2);
+    expect(ocr.recognize).toHaveBeenCalledWith(expect.objectContaining({ bytes: Buffer.from("hello"), maxTextBytes: 2 }));
+    expect(h.audit()).toEqual(Array(2).fill("acct1:get_attachment:ok:ocr"));
+    ocr.recognize.mockRejectedValue(new OcrError("ocr_busy"));
+    expect((await h.call(request)).data.error).toBe("rate_limited");
+    expect(h.audit().at(-1)).toBe("acct1:get_attachment:error:rate_limited");
+  });
+  it("withholds text on audit failure and rejects oversized and incomplete reads before recognition", async () => {
+    const ocr = service();
+    const h = await harness({ attachments: { ocr }, audit: async () => { throw new Error(); } });
+    expect((await h.call(request)).data).toEqual({ error: "internal_error", message: "The request could not be completed." });
+    for (const file of [content("12345678901"), content("short", { sizeBytes: 6 })]) {
+      const bad = await harness({ attachments: { ocr }, getAttachment: async () => file });
+      expect((await bad.call(request)).isError).toBe(true);
+    }
+    expect(ocr.recognize).toHaveBeenCalledOnce();
+  });
+  it.each(["caller", "deadline"])("waits for cleanup on %s cancellation", async how => {
+    const ocr = service();
+    const controller = new AbortController();
+    const events: string[] = [];
+    ocr.recognize.mockImplementation(async ({ signal }) => {
+      await new Promise(resolve => signal!.addEventListener("abort", resolve, { once: true }));
+      await new Promise(resolve => setTimeout(resolve, 5));
+      events.push("cleanup");
+      throw new OcrError("ocr_aborted");
+    });
+    const h = await harness({ attachments: { ocr: { ...ocr, limits: { ...ocr.limits, deadlineMs: 150 } } },
+      audit: async e => { events.push(e.result); } });
+    const pending = h.call(request, controller.signal);
+    await vi.waitFor(() => expect(ocr.recognize).toHaveBeenCalled());
+    if (how === "caller") controller.abort();
+    await pending;
+    await vi.waitFor(() => expect(events).toEqual(["cleanup", "error:provider_error"]));
   });
 });

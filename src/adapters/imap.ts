@@ -34,7 +34,7 @@ export class ImapAdapter implements MailAdapter {
       const signal = caller ? AbortSignal.any([caller, deadline]) : deadline;
       check(signal);
       const a = { ...account };
-      const c = authorize(this.options, a, creds, write);
+      const c = authorize(this.options, account, creds, write);
       if (write) address({ email: a.address });
       return await work(a, c, signal);
     } catch (e) {

@@ -21,7 +21,7 @@ export function privatePostgres() {
     running = true;
     run("psql", "-X", "-h", dir, "-d", "postgres", "-U", "test", "-f", "test/approval-migration.sql");
     pool = new pg.Pool({ host: dir, database: "postgres", user: "test", port: 5432, ssl: false });
-    for (const migration of ["001_init", "002_approvals", "003_telegram_prompt_claims", "004_telegram_recovery"]) {
+    for (const migration of ["001_init", "002_approvals", "003_telegram_prompt_claims", "004_telegram_recovery", "005_imap"]) {
       await pool.query(readFileSync("src/db/migrations/" + migration + ".sql", "utf8"));
     }
   }, 30000);

@@ -92,6 +92,7 @@ function adapterOf(provider: Provider, search?: SearchFn, getMessage?: GetMessag
 
 interface HarnessOptions {
   accounts: Account[];
+  imap?: SearchFn;
   gmail?: SearchFn;
   m365?: SearchFn;
   getGmail?: GetMessageFn;
@@ -124,9 +125,9 @@ async function harness(options: HarnessOptions) {
   const adapters: Record<Provider, MailAdapter> = {
     gmail: adapterOf("gmail", options.gmail, options.getGmail),
     m365: adapterOf("m365", options.m365),
-    imap: adapterOf("imap", async () => {
+    imap: adapterOf("imap", options.imap ?? (async () => {
       throw new NotImplementedError("imap", "search");
-    }),
+    })),
   };
   const server = new McpServer({ name: "test", version: "0.0.0" });
   registerTools(server, ctx, { adapterFor: (p) => adapters[p], deadlineMs: options.deadlineMs });
@@ -456,6 +457,18 @@ describe("search_messages: account_id all", () => {
       }
     }
     expect(auditRows.map((r) => `${r.accountId}:${r.result}`).sort()).toEqual(["g1:ok", "g2:ok", "m1:ok"]);
+  });
+
+  it("keeps other results when an IMAP host refuses a session", async () => {
+    const { call, auditRows } = await harness({
+      accounts: [account("g"), account("i", "imap")],
+      gmail: async () => ok([summary("g", "ok", dates.a)]),
+      imap: async () => { throw new AdapterError("rate_limited"); },
+    });
+    const res = await call("search_messages", { account_id: "all" });
+    expect(res.data).toMatchObject({ partial: true, messages: [{ message_id: "g:ok" }],
+      accounts: [{ status: "ok" }, { account_id: "i", error: "rate_limited" }] });
+    expect(auditRows).toContainEqual(expect.objectContaining({ accountId: "i", result: "error:rate_limited" }));
   });
 
   it("returns sorted partial success with safe per-account errors", async () => {

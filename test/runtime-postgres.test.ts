@@ -1,7 +1,10 @@
 /** Real loopback MCP and webhook traffic, real grammY and Gmail codecs. Only synthetic provider responses. */
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { once } from "node:events";
+import { provisionImap } from "../src/db/provision.js";
+import { provision } from "../src/db/imap.js";
+import type { ImapOptions } from "../src/adapters/imap.js";
+import { EventEmitter, once } from "node:events";
 import type { AddressInfo } from "node:net";
 import type { ApiClientOptions } from "grammy";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -31,6 +34,16 @@ it("refuses binding issuance with redirected output before opening a database", 
   expect(result.stderr).not.toContain("unused");
 });
 
+it("rejects password options without echoing argv or stdin", () => {
+  const result = spawnSync(process.execPath, ["--import", "tsx", "src/provision-imap.ts", "--password", "synthetic-argument"], {
+    env: {}, input: "synthetic-input", encoding: "utf8",
+  });
+  expect(result.status).toBe(1);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain("IMAP provisioning failed");
+  expect(result.stderr).not.toContain("synthetic");
+});
+
 describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () => {
   const database = privatePostgres();
   const cleanup: (() => Promise<void>)[] = [];
@@ -55,7 +68,7 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
   }
   afterEach(stop);
 
-  async function runtime(enabled = true) {
+  async function runtime(enabled = true, imapTransport?: ImapOptions) {
     const pool = database();
     const log = { warn: vi.fn(), error: vi.fn() };
     const mail = { raw: "", reads: 0, submissions: [] as unknown[], unknown: false };
@@ -64,9 +77,9 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
       edits: [] as unknown[], failEdit: false, calls: [] as string[],
     };
     const app = createRuntimeApp({
-      pool, redis: new FakeRedis(), masterKey: MASTER_KEY, log,
+      pool, imapTransport, redis: new FakeRedis(), masterKey: MASTER_KEY, log,
       config: loadConfig({
-        PUBLIC_URL: "https://mail.example.test", MASTER_KEY: MASTER_KEY.toString("base64"),
+        IMAP_ENABLED: String(!!imapTransport), PUBLIC_URL: "https://mail.example.test", MASTER_KEY: MASTER_KEY.toString("base64"),
         DATABASE_URL: "unused", REDIS_URL: "unused", TELEGRAM_APPROVALS_ENABLED: String(enabled),
         TELEGRAM_BOT_TOKEN: token, TELEGRAM_WEBHOOK_SECRET: SECRET, TELEGRAM_BOT_USERNAME: "BridgeBot",
       }),
@@ -126,6 +139,107 @@ describe.skipIf(!bin)("production Telegram wiring on disposable PostgreSQL", () 
     }
     return { webhook, call, bot, mail, log, client };
   }
+
+  function fakeTransport() {
+    let source = Buffer.alloc(0);
+    const send = vi.fn(); // SMTP accepted DATA but its final reply never arrives.
+    const fetchOne = vi.fn(async () => ({
+      uid: 3, source, size: source.length, flags: new Set(["\\Draft"]), internalDate: new Date(),
+    }));
+    const transport: ImapOptions = {
+      deadlineMs: 300, resolve: async () => ["93.184.216.34"],
+      imap: (() => Object.assign(new EventEmitter(), {
+        connect: async () => {}, close() {}, capabilities: new Map([["UIDPLUS", true]]),
+        mailboxOpen: async (path: string) => ({ path, uidValidity: 1n, uidNext: 4, exists: 1 }),
+        append: async (destination: string, data: Buffer) => {
+          source = Buffer.from(data);
+          return { destination, uid: 3, uidValidity: 1n };
+        },
+        fetchOne,
+      })) as unknown as ImapOptions["imap"],
+      smtp: (() => Object.assign(new EventEmitter(), {
+        connect: (done: () => void) => done(), close() {}, send,
+        login: (_: unknown, done: (e: null, ok: boolean) => void) => done(null, true),
+      })) as unknown as ImapOptions["smtp"],
+    };
+    return { transport, send, fetchOne };
+  }
+
+  const mailbox = { user: "u", address: "Box@example.test", host: "imap.example.test", drafts: "Drafts" };
+  it("rejects a failed login before creating records", async () => {
+    const { transport } = fakeTransport();
+    const login = vi.fn(async () => { throw new Error("synthetic refusal"); });
+    const imap = (() => Object.assign(new EventEmitter(), { connect: login, close() {} })) as unknown as ImapOptions["imap"];
+    await expect(provisionImap(database(), MASTER_KEY, mailbox, "synthetic", { ...transport, imap }))
+      .rejects.toThrow("IMAP provisioning refused");
+    expect(login).toHaveBeenCalledOnce();
+    expect((await database().query("SELECT FROM accounts WHERE provider='imap'")).rowCount).toBe(0);
+  });
+
+  it("binds grants and settings to verified accounts and serializes the four-account limit", async () => {
+    const pool = database();
+    const { transport } = fakeTransport();
+    const create = (input: Parameters<typeof provisionImap>[2]) =>
+      provisionImap(pool, MASTER_KEY, input, "synthetic", transport);
+    await expect(create({ ...mailbox, username: "alternate" })).rejects.toThrow();
+    await expect(create({ ...mailbox, send: true })).rejects.toThrow();
+    await expect(create({ ...mailbox, address: "OWNER@example.test" })).rejects.toThrow();
+    const id = await create({ ...mailbox, username: "alternate", override: true });
+    const store = new Store(pool, true);
+    const a = (await store.getAccount("u", id))!;
+    expect(a).toMatchObject({ address: "box@example.test", sendPolicy: "draft_only", grantedCapabilities: [] });
+    expect(JSON.stringify(a)).not.toContain("alternate");
+    expect(provision(a)?.username).toBe("alternate");
+    await expect(pool.query("UPDATE imap_provisions SET username_override=false WHERE account_id=$1", [id]))
+      .rejects.toMatchObject({ code: "23514" });
+    await expect(pool.query("UPDATE imap_provisions SET user_id='other' WHERE account_id=$1", [id]))
+      .rejects.toMatchObject({ code: "23503" });
+    await expect(pool.query("UPDATE imap_provisions SET host='127.0.0.1' WHERE account_id=$1", [id]))
+      .rejects.toMatchObject({ code: "23514" });
+    expect(provision({ ...a })).toBeUndefined();
+    expect(provision((await new Store(pool).getAccount("u", id))!)).toBeUndefined();
+    expect(await store.getAccount("other", id)).toBeNull();
+    expect(await store.connectOAuthAccount({ userId: "u", provider: "gmail", address: a.address,
+      plan: () => ({ kind: "write", accountId: id, credentials: "unused" }) })).toEqual({ kind: "rejected" });
+    await expect(create(mailbox)).rejects.toThrow();
+    const results = await Promise.allSettled(Array.from({ length: 6 }, (_, i) =>
+      create({ ...mailbox, draft: true, address: i + "@example.test" })));
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(3);
+    expect((await store.listAccounts("u")).filter(provision)).toHaveLength(4);
+    await pool.query("UPDATE accounts SET address='changed@example.test' WHERE account_id=$1", [id]);
+    expect(provision((await store.getAccount("u", id))!)).toBeUndefined();
+    await pool.query("DELETE FROM accounts WHERE account_id=$1", [id]);
+    expect((await pool.query("SELECT FROM imap_provisions WHERE account_id=$1", [id])).rowCount).toBe(0);
+  });
+
+  it("persists unknown on the IMAP adapter deadline inside the longer approval deadline and never replays", async () => {
+    const { transport, send, fetchOne } = fakeTransport();
+    const account_id = await provisionImap(database(), MASTER_KEY, {
+      ...mailbox, draft: true, send: true, confirm: true, smtp: "smtp.example.test",
+    }, "synthetic", transport);
+    const disabled = await runtime();
+    expect(await disabled.call("search_messages", { account_id })).toMatchObject({ error: "not_implemented" });
+    await stop();
+    const h = await runtime(true, transport);
+    expect(JSON.stringify(await h.call("list_accounts", {}))).not.toContain(mailbox.host);
+    const { code } = await createBindingService(database()).issueCode("u");
+    await h.webhook(startUpdate("/start " + code, { from: { id: chat.id }, chat }));
+    const created = await h.call("create_draft", {
+      account_id, to: [{ email: "to@example.test" }], subject: "synthetic", body_text: "review",
+    });
+    expect(created).toMatchObject({ account_id, draft_id: expect.any(String) });
+    const request = { account_id, draft_id: created.draft_id };
+    expect(await h.call("send_draft", request)).toMatchObject({ status: "pending" });
+    expect(send).not.toHaveBeenCalled();
+    const tap = () => h.webhook(callbackUpdate({ data: h.bot.messages[1]!.reply_markup!.inline_keyboard[0]![0]!.callback_data,
+      message: { chat, message_id: 100 } }));
+    await tap();
+    expect(await state()).toMatchObject({ status: "unknown" });
+    expect(fetchOne).toHaveBeenCalledTimes(4);
+    await tap();
+    expect(await h.call("send_draft", { ...request, idempotency_key: "second" })).toMatchObject({ error: "send_unknown" });
+    expect(send).toHaveBeenCalledOnce();
+  });
 
   async function pending() {
     const h = await runtime();

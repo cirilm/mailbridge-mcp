@@ -1,14 +1,41 @@
 # IMAP and SMTP adapter
 
-The adapter is disabled in the default registry. Constructing `new ImapAdapter()` leaves mail operations at `not_implemented` and health at `error`. This module adds no onboarding, account grants, configuration, migration or tool changes.
+## Operator setup
 
-## Integration requirements
+Apply migration 005. Set `IMAP_ENABLED=true` on the server and in the operator process. This flag and
+`OCR_ENABLED` default to `false` and accept only literal `true` or `false`. Disabled, shared and
+unprovisioned IMAP accounts return `not_implemented`. There is no HTTP or MCP provisioning route.
 
-- Inject `ImapOptions.provision(account)` from a trusted lookup scoped by user, account, provider, mailbox address and ownership. Return `undefined` for every unprovisioned account. Return a verified `username` and IMAP `host`, plus `smtpHost` for sending. Never construct this authorization from tool input or the credential record alone.
-- Pass decrypted per-call credentials with matching `username`, `host`, `imapPassword` and, for send, `smtpHost`. Both protocols use the same login. Ports may be omitted. The only accepted values are 993 and 465 respectively. Health checks IMAP login only.
-- Only own mailboxes in good standing qualify. Draft operations require the draft grant. Sending also requires the send grant and confirm policy. Shared write policy currently blocks IMAP. Before enabling it, integrate verified grants and keep the existing durable approval, re-read, atomic claim and outcome recording around every submission. The adapter does not store approvals or deduplicate independent calls.
-- Supply exact full paths in `draftsFolder` and `sentFolder` when needed. Otherwise the server must identify the folder by its special-use flag. Set `appendSent` only if the server does not archive outgoing mail. It defaults to off.
-- The optional `resolve`, `imap` and `smtp` factories are trusted test dependencies. Production should use the defaults.
+Build with `npm run build`. Supply the existing `DATABASE_URL` and `MASTER_KEY` securely. Pipe a single
+app password line from a trusted secret reader into the following command. The reader must write only
+the password to stdout. Never put the password in arguments, environment variables or shell history.
+
+```sh
+secret-reader | node dist/provision-imap.js --user USER_ID --address owner@example.test --host imap.example.test
+```
+
+Replace the example reader and mailbox settings. Interactive input and file redirection are refused.
+The operator must verify mailbox ownership and both server names independently. The CLI verifies an
+IMAP login over the secure transport before writing anything. It cannot verify sender identity or SMTP
+delivery. Both protocols use the same credentials. Only the encrypted account envelope holds the password.
+
+- The username defaults to the normalized address. A different `--username` requires `--override` unless
+  only case differs. The database records the override and verification time.
+- The default is read-only with empty grants and policy `draft_only`. Add `--draft` to create drafts.
+  For approval-based sending, supply all of `--draft --send --confirm --smtp smtp.example.test`.
+  [Telegram setup](telegram.md#operator-setup) is also required. The server checks grants, quota,
+  recipient rules and audit, verifies the approved snapshot again and claims the send atomically.
+- Use `--drafts` and `--sent` for full folder paths when special-use flags are unavailable.
+  Add `--append` only if SMTP does not archive sent mail.
+- Provisioning only creates accounts. Existing addresses, including OAuth accounts, cannot be reused.
+  OAuth cannot reconnect an IMAP account. There is no credential rotation command yet.
+- A transaction locks the same user row as OAuth onboarding and limits each user to four IMAP accounts
+  across hosts, at most 16 concurrent sessions per host per process. Other accounts can still succeed
+  during a partial search when one account gets `rate_limited`.
+
+The server loads settings with each scoped account lookup, including write rechecks. A private WeakMap
+binds them to the exact account object. The adapter checks provider, ownership, address, user, account,
+login and host before use. Tool inputs and encrypted credentials alone cannot authorize an account.
 
 ## Reads and limits
 

@@ -1,3 +1,4 @@
+import { ocrConfigFromEnv, type OcrConfig } from "./attachments/ocr.js";
 import { z } from "zod";
 import { WEBHOOK_SECRET } from "./telegram/webhook.js";
 import { MAX_LINK_TTL_SECONDS, DEFAULT_LINK_TTL_SECONDS } from "./attachments/storage.js";
@@ -14,6 +15,8 @@ export class ConfigError extends Error {
 const unsetIfEmpty = (value: unknown): unknown => (value === "" ? undefined : value);
 
 const Env = z.object({
+  IMAP_ENABLED: z.enum(["true", "false"]).default("false"),
+  OCR_ENABLED: z.enum(["true", "false"]).default("false"),
   PUBLIC_URL: z.string().url(),
   PORT: z.coerce.number().int().default(8080),
   MASTER_KEY: z.string().min(1, "MASTER_KEY is required (32 bytes, base64)"),
@@ -46,7 +49,7 @@ const Env = z.object({
   LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace"]).default("info"),
 });
 
-export type Config = z.infer<typeof Env>;
+export type Config = z.infer<typeof Env> & { ocr?: OcrConfig };
 
 /** Validated settings of the S3 link storage. Exists only when links were explicitly enabled. */
 export interface S3LinkSettings {
@@ -161,5 +164,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // Fail at start, not at the first attachment request.
   attachmentLinkSettings(parsed.data);
   telegramSettings(parsed.data);
+  if (parsed.data.OCR_ENABLED === "true") {
+    let ocr;
+    try {
+      ocr = ocrConfigFromEnv(env);
+    } catch {
+      throw new ConfigError("Invalid OCR configuration");
+    }
+    if (!ocr?.tempDir) throw new ConfigError("OCR_TEMP_DIR is required");
+    return { ...parsed.data, ocr };
+  }
   return parsed.data;
 }

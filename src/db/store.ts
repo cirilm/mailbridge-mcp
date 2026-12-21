@@ -1,3 +1,4 @@
+import { accountQuery, attachProvision } from "./imap.js";
 import { createHash } from "node:crypto";
 import type pg from "pg";
 import { WriteStore } from "./writes.js";
@@ -28,7 +29,7 @@ export type ConnectOutcome = { kind: "rejected" } | { kind: "connected"; account
 /** All queries are scoped by user_id. Never add a lookup by account_id alone. */
 export class Store {
   readonly writes: WriteStore;
-  constructor(private readonly pool: pg.Pool) {
+  constructor(private readonly pool: pg.Pool, private readonly imapEnabled = false) {
     this.writes = new WriteStore(pool);
   }
 
@@ -42,13 +43,17 @@ export class Store {
   }
 
   async listAccounts(userId: string): Promise<Account[]> {
-    const r = await this.pool.query("SELECT * FROM accounts WHERE user_id = $1 ORDER BY is_default DESC, label", [userId]);
-    return r.rows.map(toAccount);
+    const r = await this.pool.query(this.imapEnabled
+      ? accountQuery() + " ORDER BY a.is_default DESC, a.label"
+      : "SELECT * FROM accounts WHERE user_id = $1 ORDER BY is_default DESC, label", [userId]);
+    return r.rows.map(row => toAccount(row, this.imapEnabled));
   }
 
   async getAccount(userId: string, accountId: string): Promise<Account | null> {
-    const r = await this.pool.query("SELECT * FROM accounts WHERE user_id = $1 AND account_id = $2", [userId, accountId]);
-    return r.rows[0] ? toAccount(r.rows[0]) : null;
+    const r = await this.pool.query(this.imapEnabled
+      ? accountQuery() + " AND a.account_id=$2"
+      : "SELECT * FROM accounts WHERE user_id = $1 AND account_id = $2", [userId, accountId]);
+    return r.rows[0] ? toAccount(r.rows[0], this.imapEnabled) : null;
   }
 
   async getEncryptedCredentials(userId: string, accountId: string): Promise<string | null> {
@@ -89,7 +94,7 @@ export class Store {
         "SELECT account_id, provider, mailbox_type, credentials FROM accounts WHERE user_id = $1 AND lower(address) = $2 FOR UPDATE",
         [input.userId, input.address],
       );
-      if (found.rows.length > 1) {
+      if (found.rows.length > 1 || found.rows[0]?.provider === "imap") {
         await client.query("ROLLBACK");
         return { kind: "rejected" };
       }
@@ -171,8 +176,8 @@ export class Store {
   }
 }
 
-export function toAccount(row: Record<string, unknown>): Account {
-  return {
+export function toAccount(row: Record<string, unknown>, enabled = false): Account {
+  const account: Account = {
     grantedCapabilities: Array.isArray(row.granted_capabilities)
       ? row.granted_capabilities.filter((v): v is WriteCapability => v === "draft" || v === "send")
       : [],
@@ -186,4 +191,6 @@ export function toAccount(row: Record<string, unknown>): Account {
     isDefault: Boolean(row.is_default),
     status: row.status as Account["status"],
   };
+  if (enabled && row.auth_type === "app_password") attachProvision(account, row.provision as Record<string, unknown>);
+  return account;
 }

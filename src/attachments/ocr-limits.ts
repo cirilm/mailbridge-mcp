@@ -195,7 +195,7 @@ function csv(value: string, setting: string): string[] {
 }
 
 /**
- * Optional helper for the later wiring: reads the OCR settings from environment variables.
+ * Reads the OCR settings after server configuration validates the feature flag.
  *
  * Returns `undefined` unless `OCR_ENABLED=true` (`false` or unset is off; anything else is an error).
  * When enabled, `OCR_TESSDATA_DIR` and `OCR_LANGUAGES` (comma separated) are required. Optional:

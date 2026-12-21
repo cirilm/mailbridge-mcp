@@ -82,7 +82,7 @@ Gmail and Graph writes and Telegram approvals have synthetic provider coverage o
   does not. Without a bucket lifecycle rule expiring the `attachments/` prefix, uploaded contents persist after the link
   expires. The bucket must also be private (public access blocked) and the key limited to write and read on that prefix.
 - Onboarding connects own mailboxes only. Each mailbox requires [new consent](README.md#write-consent) for writes.
-- IMAP has no read path and returns `not_implemented`.
+- [IMAP/SMTP](docs/imap.md) and [offline OCR](docs/ocr.md) are disabled by default. Both have synthetic integration coverage only. IMAP requires operator provisioning. OCR requires external CPU and memory isolation.
 - **Automated tests simulate provider responses.** Live checks covered ordinary pagination. Gmail date
   boundaries and Microsoft Graph `$search` ranking and pagination still need live checks.
 
@@ -91,7 +91,7 @@ Gmail and Graph writes and Telegram approvals have synthetic provider coverage o
 | Area | Current limitation | Next step |
 | --- | --- | --- |
 | Onboarding | Operators provision MCP tokens in SQL. Consent and forced refresh passed live for both providers. | Verify reconnect and revocation with each provider. |
-| Search and retrieval | Gmail search metadata is heuristic (see above). IMAP has no read path. Gmail shared mailboxes are not supported. | Confirm the heuristics live, then add IMAP and shared Gmail access. |
+| Search and retrieval | Gmail search metadata is heuristic (see above). Live IMAP interoperability is unverified. Gmail shared mailboxes are not supported. | Confirm the heuristics live, test IMAP servers and add shared Gmail access. |
 | Attachments | Local HTTPS storage passed. Link expiry was observed. Automatic object expiry was not observed. | Verify lifecycle deletion and prefix-specific permissions on the intended storage service. |
 | Drafts | Inline and owned source files only. | Verify provider-specific MIME and threading behavior live. |
 | Sending | Graph can change between final version check and send. | Verify end-to-end approval and delivery in isolated test mailboxes. |
@@ -107,7 +107,7 @@ then verify reconnect and revocation with both providers.
 ### Local approval integration
 
 [Loopback tests](test/runtime-postgres.test.ts) drive a real MCP client and authenticated webhook through the
-runtime on disposable PostgreSQL through migration 004. Gmail and Telegram HTTP responses are simulated.
+runtime on disposable PostgreSQL through migration 005. Gmail, IMAP, SMTP and Telegram responses are simulated.
 Checks cover private binding, a wrong message, concurrent approval and rejection, unchanged and changed drafts,
 expiry, uncertain submission and a failed final edit recovered after restart. Live bot registration, write consent
 and actual mail submission remain unverified.
@@ -144,6 +144,11 @@ PostgreSQL 17.4, Valkey 8.1.3 and SeaweedFS 4.58. Only the external mail and ide
   original bytes. The one-day lifecycle rule survived a storage restart. Test objects were deleted explicitly.
 
 ### Automated checks
+
+The P2 integration passed local typecheck, build and the disposable PostgreSQL suite. The tests cover
+a lost SMTP acknowledgement after submission and durable replay prevention. Eleven native OCR tests
+were skipped. Live TLS, provider-specific folder behavior, SMTP delivery, real Poppler rendering and
+Tesseract recognition remain unverified.
 
 The P1 runtime integration passed typecheck, build and 1,148 tests in 29 files locally, including the
 [private PostgreSQL suites](docs/telegram.md#tests). A separate disposable-database check in a private

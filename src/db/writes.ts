@@ -4,6 +4,7 @@ import { AdapterError } from "../adapters/errors.js";
 import type { Account, DraftInput, DraftSnapshot, WriteCapability } from "../adapters/types.js";
 import { digest, envelope, files, snapshotHash, valid, writable } from "../policy/draft.js";
 import type { ApprovalDecisionSink } from "../telegram/approval.js";
+import { accountQuery, provision } from "./imap.js";
 import { toAccount } from "./store.js";
 
 export type Decision = Parameters<ApprovalDecisionSink["onDecision"]>[0];
@@ -49,12 +50,15 @@ async function lockOwner(c: Client, id: string, bound = false) {
 }
 
 async function authorize(c: Client, a: Account, capability: WriteCapability, mail?: Mail) {
-  const row = (await c.query("SELECT * FROM accounts WHERE user_id=$1 AND account_id=$2 FOR UPDATE",
+  const imap = a.provider === "imap";
+  const row = (await c.query(imap
+    ? accountQuery(true) + " AND a.account_id=$2 FOR UPDATE OF a,p"
+    : "SELECT * FROM accounts WHERE user_id=$1 AND account_id=$2 FOR UPDATE",
     [a.userId, a.accountId])).rows[0];
-  if (!row || row.auth_type !== "oauth2" || row.address !== a.address || row.provider !== a.provider) {
+  if (!row || row.auth_type !== (imap ? "app_password" : "oauth2") || row.address !== a.address || row.provider !== a.provider) {
     throw new AdapterError("not_found");
   }
-  const current = toAccount(row);
+  const current = toAccount(row, !!provision(a));
   writable(current, capability);
   if (mail) {
     const rules = await c.query<{kind: "allow" | "deny"; pattern: string}>(

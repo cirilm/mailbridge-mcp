@@ -1,3 +1,4 @@
+import { provision } from "../db/imap.js";
 import { createHash } from "node:crypto";
 import { AdapterError } from "../adapters/errors.js";
 import { assertBodyWithinLimit } from "../adapters/read.js";
@@ -27,7 +28,7 @@ export function address(a: Address): void {
 }
 
 export function writable(a: Account, capability: WriteCapability): void {
-  if (a.provider === "imap" || a.mailboxType !== "own") throw new AdapterError("not_implemented");
+  if ((a.provider === "imap" && !provision(a)) || a.mailboxType !== "own") throw new AdapterError("not_implemented");
   if (a.status !== "ok") throw new AdapterError("auth_expired");
   if (!a.grantedCapabilities?.includes("draft") || !a.grantedCapabilities.includes(capability)) {
     throw new AdapterError("insufficient_scope");

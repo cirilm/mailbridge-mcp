@@ -30,6 +30,7 @@ import {
   type AttachmentLinkConfig,
   type ResolvedLinkConfig,
 } from "../attachments/storage.js";
+import { OcrError, ocrErrorToAdapterCode, type OcrService } from "../attachments/ocr.js";
 import { extractText, isTextMimeType } from "../attachments/text.js";
 import {
   ACCOUNT_DEADLINE_MS,
@@ -50,6 +51,7 @@ import type { ToolContext, ToolDeps } from "./index.js";
 
 /** Optional extension of `ToolDeps`. Everything in it is off unless injected. */
 export interface AttachmentToolOptions {
+  ocr?: Pick<OcrService, "limits" | "status" | "recognize">;
   /** Enables `mode: "link"`. Without it link mode is refused (`link_unavailable`). */
   link?: AttachmentLinkConfig;
   /** Randomness for object keys. Tests inject a fixed source; production uses `crypto.randomBytes`. */
@@ -73,7 +75,7 @@ const UNTRUSTED_NOTICE =
 const LINK_UNAVAILABLE_MESSAGE = "Link mode is not enabled on this server. Use mode 'text' or 'base64'.";
 const STORAGE_ERROR_MESSAGE = "The attachment could not be stored for download.";
 
-type Mode = "text" | "link" | "base64";
+type Mode = "ocr" | "text" | "link" | "base64";
 
 interface GetAttachmentArgs {
   message_id: string;
@@ -92,6 +94,7 @@ class StorageError extends Error {
 
 function failureOf(err: unknown): { code: ToolErrorCode; message: string } {
   if (err instanceof StorageError) return { code: "storage_error", message: STORAGE_ERROR_MESSAGE };
+  if (err instanceof OcrError && err.code !== "ocr_aborted") err = new AdapterError(ocrErrorToAdapterCode(err.code));
   const adapter = toAdapterError(err);
   return { code: adapter.code, message: adapter.message };
 }
@@ -247,8 +250,10 @@ async function getAttachment(
   if (!ATTACHMENT_ID.test(args.attachment_id)) return refuse("not_found", new AdapterError("not_found").message);
   if (args.mode === "link" && runtime.link === undefined) return refuse("link_unavailable", LINK_UNAVAILABLE_MESSAGE);
 
-  // Text mode downloads up to the hard cap and cuts the text afterwards; the others are strict.
-  const fetchLimit = args.mode === "text" ? MAX_ATTACHMENT_BYTES : args.max_bytes;
+  const ocr = args.mode === "ocr" ? deps.attachments?.ocr : undefined;
+  if (args.mode === "ocr" && !ocr) return refuse("not_implemented", "OCR is disabled.");
+  const fetchLimit = ocr?.limits.maxInputBytes ?? (args.mode === "text" ? MAX_ATTACHMENT_BYTES : args.max_bytes);
+  let scan: Uint8Array | undefined;
 
   let data: Record<string, unknown> | undefined;
   let failed: { code: ToolErrorCode; message: string } | undefined;
@@ -256,6 +261,8 @@ async function getAttachment(
   try {
     data = await withDeadline(
       async (expired, signal) => {
+        if (ocr && !(await ocr.status()).ready) throw new AdapterError("provider_error");
+        if (expired()) throw new AdapterError("provider_error");
         const creds = await ctx.credentialsFor(account);
         if (expired()) throw new AdapterError("provider_error");
         const content = await deps
@@ -266,6 +273,11 @@ async function getAttachment(
         const file = checkedAttachment(content, args.attachment_id, fetchLimit);
         const base = describeFile(account.accountId, args, file);
 
+        if (ocr) {
+          if (content.meta.sizeBytes !== file.bytes.byteLength) throw new AdapterError("provider_error");
+          scan = file.bytes;
+          return base;
+        }
         if (args.mode === "text") {
           if (!isTextMimeType(file.mimeType)) throw new AdapterError("unsupported_content");
           const text = extractText(file.bytes, args.max_bytes);
@@ -288,6 +300,16 @@ async function getAttachment(
       deps.deadlineMs ?? ACCOUNT_DEADLINE_MS,
       caller,
     );
+    // Independent budget includes queueing. Await cleanup even when the caller cancels.
+    if (ocr && scan) {
+      const deadline = AbortSignal.timeout(ocr.limits.deadlineMs);
+      const signal = caller ? AbortSignal.any([caller, deadline]) : deadline;
+      signal.throwIfAborted();
+      const result = await ocr.recognize({ bytes: scan, maxTextBytes: args.max_bytes, signal });
+      signal.throwIfAborted();
+      data = { ...data, text: result.text, text_bytes: result.textBytes, truncated: result.truncated,
+        pages_total: result.pagesTotal, pages_processed: result.pagesProcessed };
+    }
   } catch (err) {
     failed = failureOf(err);
   }
@@ -319,6 +341,7 @@ export function registerAttachmentTools(server: McpServer, ctx: ToolContext, dep
         "Content of one file attachment (message_id and attachment_id as listed by get_message). " +
         "mode 'text' (default) returns allow-listed UTF-8 text types only (plain text, CSV, Markdown, HTML, XML, JSON, " +
         "calendar, vCard), cut to max_bytes UTF-8 bytes with 'truncated' set. " +
+        "mode 'ocr' explicitly requests offline recognition when enabled. max_bytes limits returned text. " +
         "mode 'base64' returns the whole file and fails with too_large above max_bytes. " +
         (runtime.link === undefined
           ? "mode 'link' is not enabled on this server. "
@@ -329,7 +352,7 @@ export function registerAttachmentTools(server: McpServer, ctx: ToolContext, dep
       inputSchema: {
         message_id: z.string().min(1).max(MAX_MESSAGE_ID_CHARS),
         attachment_id: z.string().min(1).max(MAX_ATTACHMENT_ID_CHARS),
-        mode: z.enum(["text", "link", "base64"]).default("text"),
+        mode: z.enum(["text", "link", "base64", "ocr"]).default("text"),
         max_bytes: z.number().int().min(1).max(MAX_ATTACHMENT_BYTES).default(DEFAULT_MAX_BYTES),
       },
       // Link mode copies the attachment into external storage, so the tool is read-only only without it.

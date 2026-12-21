@@ -1,9 +1,9 @@
 # Offline OCR for scanned attachments
 
 Opt-in, bounded, offline text recognition for scanned PDFs and images, built on tools that are already
-installed on the host: `tesseract`, and for PDFs `pdfinfo` and `pdftoppm` (poppler). **Status: module and
-tests only.** It is not yet wired into `get_attachment` and nothing starts it; see
-[Integration notes](#integration-notes-for-get_attachment).
+installed on the host: `tesseract`, and for PDFs `pdfinfo` and `pdftoppm` (poppler). Set `OCR_ENABLED=true` to enable explicit
+[`get_attachment` OCR](#integration-notes-for-get_attachment). The default is `false`.
+External CPU and memory isolation is required before enabling this feature.
 
 - Nothing is installed or downloaded by this module, and nothing is sent to a network. Language data is a
   local directory the operator provides.
@@ -50,12 +50,12 @@ runner, and `onCleanupFailure` receives [cleanup failures](#cleanup-failures):
 Bad configuration throws `OcrConfigError` when the service is created. The message names the setting, never
 its value.
 
-`ocrConfigFromEnv(env)` is an optional helper for the later wiring: it returns `undefined` unless
+`ocrConfigFromEnv(env)` returns `undefined` unless
 `OCR_ENABLED=true`, and then reads `OCR_TESSDATA_DIR`, `OCR_LANGUAGES` (comma separated),
 `OCR_DEFAULT_LANGUAGES`, `OCR_TESSERACT_PATH`, `OCR_PDFINFO_PATH`, `OCR_PDFTOPPM_PATH`, `OCR_TEMP_DIR` and the
 limit variables `OCR_MAX_INPUT_BYTES`, `OCR_MAX_PAGES`, `OCR_DPI`, `OCR_MAX_PIXELS`, `OCR_MAX_DIMENSION`,
 `OCR_MAX_TOTAL_PIXELS`, `OCR_MAX_TEXT_BYTES`, `OCR_TIMEOUT_MS`, `OCR_DEADLINE_MS`, `OCR_MAX_CONCURRENT` and
-`OCR_MAX_QUEUED`. The variable names are a proposal; `src/config.ts` is not changed.
+`OCR_MAX_QUEUED`. Server startup requires `OCR_TEMP_DIR` even though the standalone library permits a default.
 
 ## Limits
 
@@ -135,10 +135,9 @@ is left to the decoder.
 this environment: `PATH=/usr/bin:/bin`, `LC_ALL=C`, `LANG=C`, `OMP_THREAD_LIMIT=1`, `TESSDATA_PREFIX`, and
 `HOME`, `TMPDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME` all set to the job directory. The working directory is the
 job directory, stdin is closed, and the child is a process-group leader. On timeout, abort or stdout overflow
-the whole group is killed with `SIGKILL` (helpers included), **also when the leader has already exited**: helpers
-it left behind are still members of the group (a group id is not reused while any member lives, and an empty
-group just answers `ESRCH`, which is ignored). If a helper keeps the pipes open after the tool exited, the group
-is killed when the pipe grace (0.5 s) is over. The runner settles even if the pipes never close. stdout is
+the runner signals the process group with `SIGKILL`. Immediately on leader exit the runner also kills
+any remaining same-group helpers. The 0.5 second pipe grace only lets the runner settle if pipes stay
+open. It sends no subsequent signal. stdout is
 capped; stderr is capped and discarded. Helpers that moved to their own session or group are out of reach.
 
 ### Cleanup failures
@@ -172,22 +171,24 @@ An abort always wins: if the signal has fired when a job fails, the error is `oc
 
 ## Integration notes for `get_attachment`
 
-Suggested wiring (not done here; the files are shared):
+Use `mode: "ocr"` for scanned PDFs and images. No other mode runs OCR. Each request checks account
+ownership and readiness before provider I/O. Disabled OCR returns `not_implemented`. Missing tools or
+language data return `provider_error`. All three binaries and configured languages must be ready.
 
-- Add an optional `ocr` service to `ToolDeps.attachments`, built once at startup from `ocrConfigFromEnv`.
-  Log `await service.status()` (names only) and run `sweepStaleOcrDirs(tempDir)` at startup to remove job
-  directories a crash left behind (only old, private, correctly named directories of this user).
-- Offer OCR as an explicit choice (for example `mode: "ocr"` or text mode with `ocr: true`), never silently
-  as a fallback. Use `service.supportsMimeType(mimeType)` to decide whether to offer it and let `recognize`
-  decide by the bytes.
-- Two different limits apply. The **download** cap must be `service.limits.maxInputBytes` (the file has to be
-  fetched whole), while the caller's `max_bytes` is the **text budget** and goes in as `maxTextBytes`. Keep the
-  existing strict base64 decode (`decodeBase64Bounded`) in front of it.
-- Pass the request's `AbortSignal` as `signal`.
-- Return the text with `untrusted: true`, the existing notice, and the `truncated`, `pagesTotal` and
-  `pagesProcessed` fields. The audit row must be written before content is returned, as for the other modes.
-- Translate `OcrError` with `ocrErrorToAdapterCode`; rethrow `ocr_aborted`.
-- Nothing from OCR may be logged: not the text, not file names, not tool output.
+The normal 30 second account deadline covers readiness, credentials and the whole file download up to
+`OCR_MAX_INPUT_BYTES`. Recognition then gets a separate `OCR_DEADLINE_MS` budget (120 seconds by
+default), including queue time. Cancellation and timeout signal the job and await cleanup. Allow clients
+time for both stages and cleanup. Queue overflow returns `rate_limited`.
+
+`max_bytes` bounds only UTF-8 output, subject to the service cap. The result includes `text`, `text_bytes`,
+`truncated`, `pages_total`, `pages_processed`, `untrusted: true` and the attachment notice.
+The tool never caches or links OCR data. It records `ok:ocr` or a safe error before returning and
+withholds content on audit failure.
+
+Set `OCR_TEMP_DIR` to a dedicated absolute path under a trusted parent. Startup creates the final
+directory or requires an existing service-owned directory with mode 0700. It sweeps private job
+directories older than one hour. Startup warnings list only missing binary names. Cleanup failures
+emit the fixed warning `ocr_cleanup_failed`.
 
 ## Limitations
 

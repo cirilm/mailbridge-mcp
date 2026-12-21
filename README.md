@@ -1,6 +1,6 @@
 # MailBridge MCP
 
-One MCP server for multiple **Microsoft 365** and **Gmail** mailboxes. MCP clients can read and search mail, create drafts with separate consent and request an owner-approved send. IMAP/SMTP is planned.
+One MCP server for multiple **Microsoft 365** and **Gmail** mailboxes. MCP clients can read and search mail, create drafts with separate consent and request an owner-approved send. [IMAP/SMTP](docs/imap.md) and [offline OCR](docs/ocr.md) are optional and disabled by default.
 
 > Status: early development. Not ready for production use. See [live verification status](STATUS.md).
 
@@ -192,7 +192,7 @@ bucket: treat the bucket with the same care as the mailbox.
 - Microsoft Graph can list a larger attachment size in `get_message` than the decoded file size.
   Use `get_attachment.size_bytes` for the actual file size.
 - Draft, send and Telegram tests use simulated providers. Graph has a residual edit race between final version check and submission.
-- One own mailbox per onboarding; no shared mailboxes through onboarding, IMAP has no read path.
+- One own mailbox per onboarding; no shared mailboxes through onboarding. IMAP requires separate operator provisioning.
 - Static bearer tokens (no OAuth 2.1 for MCP clients yet) and no token-management CLI.
 - Google refresh tokens in *Testing* status expire after seven days; tenants can revoke or restrict consent at any time.
   Then `auth_expired` is returned and the mailbox has to be reconnected.

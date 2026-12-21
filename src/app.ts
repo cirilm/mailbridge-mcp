@@ -14,7 +14,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { adapterFor as defaultAdapterFor } from "./adapters/index.js";
 import { GmailAdapter } from "./adapters/gmail.js";
-import { ImapAdapter } from "./adapters/imap.js";
+import { AdapterError } from "./adapters/errors.js";
+import { provision } from "./db/imap.js";
+import { ImapAdapter, type ImapOptions } from "./adapters/imap.js";
 import { M365Adapter } from "./adapters/m365.js";
 import type { FetchFn } from "./adapters/read.js";
 import type { MailAdapter, Provider } from "./adapters/types.js";
@@ -64,7 +66,7 @@ export type AppConfig = Pick<
   | "S3_ACCESS_KEY"
   | "S3_SECRET_KEY"
   | "S3_FORCE_PATH_STYLE"
->;
+> & Partial<Pick<Config, "IMAP_ENABLED">>;
 
 export interface AppDeps {
   approvalChannel?: ApprovalChannel;
@@ -76,7 +78,8 @@ export interface AppDeps {
   log: AppLog;
   /** Network for the provider APIs (OAuth token endpoints, Gmail, Graph). Default: the global `fetch`. */
   fetchImpl?: FetchFn;
-  /** Replaces the adapters entirely (unit tests of the wiring). Default: Gmail, Graph and IMAP adapters over `fetchImpl`. */
+  /** Offline tests can substitute the transport while retaining database authorization. */
+  imapTransport?: Omit<ImapOptions, "provision">;
   adapterFor?: ToolDeps["adapterFor"];
   /** Tool settings other than the link storage, which only the configuration can enable. */
   tools?: Omit<ToolDeps, "adapterFor" | "attachments" | "writes" | "approvalChannel"> & { attachments?: Omit<AttachmentToolOptions, "link"> };
@@ -119,12 +122,12 @@ function linkConfigFor(deps: AppDeps): AttachmentLinkConfig | undefined {
   return link;
 }
 
-function adaptersOver(fetchImpl: FetchFn | undefined): ToolDeps["adapterFor"] {
-  if (fetchImpl === undefined) return defaultAdapterFor;
+function adaptersOver(fetchImpl: FetchFn | undefined, enabled: boolean, transport?: AppDeps["imapTransport"]): ToolDeps["adapterFor"] {
+  if (!enabled && fetchImpl === undefined) return defaultAdapterFor;
   const adapters: Record<Provider, MailAdapter> = {
     gmail: new GmailAdapter({ fetchImpl }),
     m365: new M365Adapter({ fetchImpl }),
-    imap: new ImapAdapter(),
+    imap: new ImapAdapter(enabled ? { ...transport, provision } : {}),
   };
   return (provider) => adapters[provider];
 }
@@ -143,7 +146,7 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
 /** Wires everything and returns an HTTP server that is not yet listening. Throws a sanitized error for invalid settings. */
 export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
   const link = linkConfigFor(deps);
-  const adapterFor = deps.adapterFor ?? adaptersOver(deps.fetchImpl);
+  const adapterFor = deps.adapterFor ?? adaptersOver(deps.fetchImpl, deps.config.IMAP_ENABLED === "true", deps.imapTransport);
   const toolDeps: ToolDeps = {
     ...deps.tools,
     writes: deps.store.writes,
@@ -170,7 +173,12 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
       getAccount: (id) => deps.store.getAccount(userId, id),
       // Onboarded OAuth accounts get a refreshed access token (Redis lock + compare-and-swap);
       // access-token-only and IMAP records are returned as stored.
-      credentialsFor: (account) => oauth.credentials.credentialsFor(userId, account),
+      credentialsFor: async (account) => {
+        if (account.provider === "imap" && (deps.config.IMAP_ENABLED !== "true" || !provision(account))) {
+          throw new AdapterError("not_implemented");
+        }
+        return oauth.credentials.credentialsFor(userId, account);
+      },
       audit: (e) => deps.store.audit({ userId, ...e }),
     };
   }
