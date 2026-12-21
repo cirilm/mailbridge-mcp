@@ -889,6 +889,36 @@ describe("with the real Gmail and Graph adapters", () => {
     });
   }
 
+  it("round trips a Gmail handle through get_message and get_attachment after rotation", async () => {
+    const seen: string[] = [];
+    const fetchImpl = vi.fn<FetchFn>(async (url) => {
+      seen.push(url);
+      if (url.endsWith("/attachments/current")) return json({ size: 5, data: "aGVsbG8" });
+      return json({
+        id: "msg1", internalDate: "1767225600000",
+        payload: {
+          mimeType: "multipart/mixed", headers: [],
+          parts: [{
+            partId: "0", mimeType: "text/plain", filename: "notes.txt",
+            body: { attachmentId: seen.length === 1 ? "previous" : "current", size: 5 },
+          }],
+        },
+      });
+    });
+    const h = await harness({ adapters: { gmail: new GmailAdapter({ fetchImpl }) } });
+    const msg = await h.client.callTool({ name: "get_message", arguments: { message_id: MESSAGE } });
+    expect(msg.isError).toBeFalsy();
+    const text = (msg.content as { text: string }[])[0]!.text;
+    expect(text).not.toContain("previous");
+    const handle = JSON.parse(text).attachments[0].attachment_id;
+    expect(handle).toMatch(/^mb1\./);
+    const result = await h.call(base({ attachment_id: handle, mode: "base64" }));
+    expect(result.isError).toBe(false);
+    expect(result.data).toMatchObject({ attachment_id: handle, content_base64: "aGVsbG8=" });
+    expect(result.text).not.toContain("current");
+    expect(seen.map(url => url.split("/msg1")[1])).toEqual(["?format=full", "?format=full", "/attachments/current"]);
+  });
+
   it("returns a Gmail binary attachment byte for byte as base64", async () => {
     const seen: string[] = [];
     const bytes = Buffer.from(Array.from({ length: 1000 }, (_, i) => (i * 7) & 0xff));

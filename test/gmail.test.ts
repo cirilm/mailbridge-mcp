@@ -807,9 +807,9 @@ describe("Gmail getMessage MIME", () => {
       bodyText: "Hello\nworld \u017e\nSecond text part",
       bodyHtml: "<p>Hello <b>world</b></p>",
       attachments: [
-        { attachmentId: "ATT_logo", filename: "logo.png", mimeType: "image/png", sizeBytes: 99, isInline: true },
-        { attachmentId: "ATT_pdf-1", filename: "report.pdf", mimeType: "application/pdf", sizeBytes: 12345, isInline: false },
-        { attachmentId: "ATT_eml", filename: "fwd.eml", mimeType: "message/rfc822", sizeBytes: 500, isInline: false },
+        { attachmentId: expect.stringMatching(/^mb1\.[A-Za-z0-9_-]{43}$/), filename: "logo.png", mimeType: "image/png", sizeBytes: 99, isInline: true },
+        { attachmentId: expect.stringMatching(/^mb1\.[A-Za-z0-9_-]{43}$/), filename: "report.pdf", mimeType: "application/pdf", sizeBytes: 12345, isInline: false },
+        { attachmentId: expect.stringMatching(/^mb1\.[A-Za-z0-9_-]{43}$/), filename: "fwd.eml", mimeType: "message/rfc822", sizeBytes: 500, isInline: false },
       ],
       hasAttachment: true,
       flags: { read: true, flagged: true },

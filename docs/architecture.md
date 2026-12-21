@@ -33,10 +33,16 @@ Supporting services: Postgres (accounts, policy, audit, encrypted credentials) �
 | 2 | Service resolves user, account, token; fans out per mailbox for `all` |
 | 3–4 | Adapter searches: Graph `$search`, Gmail `q=`, IMAP `SEARCH` |
 | 5 | Client gets a normalized, untrusted list |
-| 6–8 | `get_message` / `get_attachment`: adapter fetches body and binaries; mailparser splits MIME |
+| 6–8 | `get_message` / `get_attachment`: adapter reads message content and attachment metadata, then resolves the selected file |
 | 9 | The adapter fetches the bytes (at most 2,000,000, strictly bounded); `text` mode extracts allow-listed UTF-8 text. Planned, not built: OCR and caching by file hash |
 | 10 | Client gets bounded text, base64, or (only if the operator enabled link mode) a presigned link valid for at most 15 minutes |
 | 11 | Audit row (no body) |
+
+### Gmail attachment identity
+
+Gmail can rotate `body.attachmentId` between reads. For an immutable `partId`, MailBridge returns `mb1.` followed by the unpadded base64url SHA-256 digest of the UTF-8 JSON array `[accountId, providerMessageId, partId]`. The handle identifies a part and grants no access. Part IDs are numeric dotted paths up to 128 characters. Only the root can use the empty string.
+
+After authorization, `get_attachment` rereads the full message and requires a single matching handle. It rejects duplicate part or download IDs across the bounded tree and uses only the fresh download ID in the Gmail URL. A part without a part ID requires an exact unique raw ID outside the reserved version namespace. Filename and size never select a part. P1 draft source attachments must use the same authorized source-message resolution.
 
 ## Wiring
 
@@ -58,7 +64,7 @@ Own-mailbox onboarding for Gmail and Microsoft 365 (`src/oauth`): `POST /oauth/{
 - An expired token is refreshed by one process at a time (Redis lock with owner-checked release). The result is written with a compare-and-swap on the exact encrypted record that was read, before the new token is used; a lost swap means a reconnect or another refresh won and the row is read again. `invalid_grant` marks the account with the same compare-and-swap.
 - Adapters only ever receive `{ accessToken }`.
 
-Nothing here has run against Google or Microsoft: the tests use a synthetic `fetch`, an in-memory Redis and PostgreSQL.
+Automated tests use synthetic provider responses. See [live verification status](../STATUS.md).
 
 ## Send flow
 

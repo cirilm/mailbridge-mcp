@@ -161,6 +161,85 @@ describe("Gmail getAttachment", () => {
     expect(content.bytes.toString("utf8")).toBe("two");
   });
 
+  describe("scoped part handles", () => {
+    it("keeps identical files distinct across rotation and reordering, scoped to message and account", async () => {
+      const seen: Seen[] = [];
+      let id = "abc123";
+      let parts = [filePart("old", { partId: "1.2" }), filePart("other", { partId: "1.3" })];
+      const adapter = adapterOver(gmail(seen, { message: () => json(messageWith(parts, { id })) }));
+      const list = async () => (await adapter.getMessage(account(), CREDS, id)).attachments.map(a => a.attachmentId);
+      const [first, second] = await list();
+      expect(first).toMatch(/^mb1\.[A-Za-z0-9_-]{43}$/);
+      expect(first).not.toBe(second);
+      parts = [filePart("other2", { partId: "1.3" }), filePart("new", { partId: "1.2" })];
+      expect(await list()).toEqual([second, first]);
+      const result = await adapter.getAttachment(account(), CREDS, id, first!);
+      expect(result.meta.attachmentId).toBe(first);
+      expect(seen.at(-1)?.url).toBe(BASE + "/messages/abc123/attachments/new");
+      seen.length = 0;
+      expect(await codeOf(adapter.getAttachment(account(), CREDS, id, "new"))).toBe("not_found");
+      expect(await codeOf(adapter.getAttachment(account({ accountId: "acc2" }), CREDS, id, first!))).toBe("not_found");
+      id = "def456";
+      expect(await codeOf(adapter.getAttachment(account(), CREDS, id, first!))).toBe("not_found");
+      expect(seen.every(s => s.url.endsWith("?format=full"))).toBe(true);
+    });
+
+    it("supports an empty root part ID", async () => {
+      const seen: Seen[] = [];
+      const adapter = adapterOver(gmail(seen, {
+        message: () => json(messageWith([], { payload: filePart("root" + seen.length, { partId: "" }) })),
+      }));
+      const msg = await adapter.getMessage(account(), CREDS, "abc123");
+      const handle = msg.attachments[0]!.attachmentId;
+      expect(handle).toMatch(/^mb1\./);
+      await adapter.getAttachment(account(), CREDS, "abc123", handle);
+      expect(seen.at(-1)?.url).toContain("/attachments/root2");
+    });
+
+    it("rejects malformed, oversized or ambiguous part identities anywhere in the tree", async () => {
+      for (const extra of [
+        ...["", null, 1, "1.", ".2", "1..2", "x", "1".repeat(129)].map(partId => filePart("bad", { partId })),
+        filePart("other", { partId: "1" }),
+        { mimeType: "multipart/mixed", partId: "1", parts: [] },
+        { mimeType: "message/rfc822", parts: [{ mimeType: "text/plain", partId: "1" }] },
+        filePart("raw", { partId: "2" }),
+      ]) {
+        const seen: Seen[] = [];
+        const adapter = adapterOver(gmail(seen, {
+          message: () => json(messageWith([filePart("raw", { partId: "1" }), extra])),
+        }));
+        expect(await codeOf(adapter.getMessage(account(), CREDS, "abc123"))).toBe("provider_error");
+        expect(await codeOf(adapter.getAttachment(account(), CREDS, "abc123", "raw"))).toBe("provider_error");
+        expect(seen).toHaveLength(2);
+      }
+    });
+
+    it("never treats a reserved handle as a legacy ID", async () => {
+      const seen: Seen[] = [];
+      const fake = "mb1." + "a".repeat(43);
+      const adapter = adapterOver(gmail(seen, { message: () => json(messageWith([filePart(fake)])) }));
+      for (const bad of ["mb1.", "MB1.test", "mb2.test", fake + "x", fake.slice(0, -1), "mb1." + "x".repeat(2048), ".", ".."]) {
+        expect(await codeOf(adapter.getAttachment(account(), CREDS, "abc123", bad))).toBe("not_found");
+      }
+      expect(seen).toHaveLength(0);
+      expect(await codeOf(adapter.getAttachment(account(), CREDS, "abc123", fake))).toBe("provider_error");
+      expect(seen).toHaveLength(1);
+    });
+
+    it("fails closed on rotated or duplicated legacy IDs", async () => {
+      const seen: Seen[] = [];
+      let parts = [filePart("old")];
+      const adapter = adapterOver(gmail(seen, { message: () => json(messageWith(parts)) }));
+      const msg = await adapter.getMessage(account(), CREDS, "abc123");
+      expect(msg.attachments[0]?.attachmentId).toBe("old");
+      parts = [filePart("new")];
+      expect(await codeOf(adapter.getAttachment(account(), CREDS, "abc123", "old"))).toBe("not_found");
+      parts = [filePart("old"), filePart("old")];
+      expect(await codeOf(adapter.getAttachment(account(), CREDS, "abc123", "old"))).toBe("provider_error");
+      expect(seen).toHaveLength(3);
+    });
+  });
+
   describe("message and attachment identity", () => {
     it("fails with not_found, without a second request, when the message does not list the attachment", async () => {
       const seen: Seen[] = [];
@@ -308,6 +387,7 @@ describe("Gmail getAttachment", () => {
 
   describe("unusable provider responses", () => {
     it.each([
+      ["wrong download ID", { attachmentId: "other", size: 5, data: b64url("hello") }],
       ["missing data", { size: 5 }],
       ["non-string data", { size: 5, data: 5 }],
       ["standard base64 alphabet", { size: 3, data: "a+b/" }],

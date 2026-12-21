@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { AdapterError, toAdapterError } from "./errors.js";
 import { attachmentJsonLimit, decodeBase64Bounded, resolveMaxBytes } from "../attachments/limits.js";
 import { buildGmailFilters } from "./gmail-query.js";
 import {
-  ATTACHMENT_ID,
+  isRawAttachmentId,
+  type PayloadContent,
   asRecord,
   decodeHtmlEntities,
   decodeMimeWords,
@@ -38,6 +40,14 @@ import {
   type SearchQuery,
   type SearchResult,
 } from "./types.js";
+
+const HANDLE = /^mb1\.[A-Za-z0-9_-]{43}$/;
+
+function publicId(account: Account, messageId: string, file: PayloadContent["attachments"][number]): string {
+  if (file.partId === undefined) return file.rawId;
+  const identity = JSON.stringify([account.accountId, messageId, file.partId]);
+  return "mb1." + createHash("sha256").update(identity).digest("base64url");
+}
 
 /** The only Gmail endpoint this adapter talks to. Nothing caller-supplied can change host or user. */
 const BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -154,13 +164,16 @@ export class GmailAdapter implements MailAdapter {
       const raw = await this.get(`/messages/${encodeURIComponent(providerId)}?format=full`, token, signal);
       const common = parseCommon(raw, providerId);
       const content = readPayload(common.payload, true);
-      const summary = summaryFields(account, common, content.attachments.some((a) => !a.isInline));
+      const summary = summaryFields(account, common, content.attachments.some((a) => !a.meta.isInline));
 
       const message: Message = {
         ...summary,
         cc: parseAddressList(common.headers.get("cc")),
         bodyText: content.text ?? "",
-        attachments: content.attachments,
+        attachments: content.attachments.map((file) => ({
+          ...file.meta,
+          attachmentId: publicId(account, providerId, file),
+        })),
         flags: { read: !common.labels.has("UNREAD"), flagged: common.labels.has("STARRED") },
       };
       if (content.html !== undefined) message.bodyHtml = content.html;
@@ -173,10 +186,8 @@ export class GmailAdapter implements MailAdapter {
   /**
    * File attachment content in two bounded reads, both `GET` only:
    *
-   * 1. `users.messages.get(format=full)`, to confirm that this exact message exists and lists exactly this
-   *    attachment ID (the part tree is walked for metadata, no body is decoded). Gmail may issue different
-   *    attachment IDs for the same part on later reads; an ID that is not in the message now is `not_found`
-   *    and the caller must list the message again.
+   * 1. Resolve the scoped handle against a fresh, unique part in users.messages.get(format=full).
+   *    Only parts lacking partId use exact raw IDs. Gmail can rotate the download ID on every read.
    * 2. `users.messages.attachments.get`, whose JSON is cut off at the base64 size of `maxBytes` plus a fixed
    *    overhead before it is buffered. The decoded size is then checked strictly against `maxBytes` and against
    *    the size Gmail reports.
@@ -193,7 +204,9 @@ export class GmailAdapter implements MailAdapter {
     try {
       const token = this.authorize(account, creds);
       if (typeof providerId !== "string" || !ID.test(providerId)) throw new AdapterError("not_found");
-      if (typeof attachmentId !== "string" || !ATTACHMENT_ID.test(attachmentId)) throw new AdapterError("not_found");
+      if (typeof attachmentId !== "string" || (!HANDLE.test(attachmentId) && !isRawAttachmentId(attachmentId))) {
+        throw new AdapterError("not_found");
+      }
       const maxBytes = resolveMaxBytes(options.maxBytes);
       const { signal } = options;
       const messagePath = `/messages/${encodeURIComponent(providerId)}`;
@@ -201,23 +214,29 @@ export class GmailAdapter implements MailAdapter {
       const message = asRecord(await this.get(`${messagePath}?format=full`, token, signal));
       const payload = asRecord(message?.payload);
       if (message === undefined || payload === undefined || message.id !== providerId) throw new AdapterError("provider_error");
-      const meta = readPayload(payload, false).attachments.find((a) => a.attachmentId === attachmentId);
-      if (meta === undefined) throw new AdapterError("not_found");
+      const matches = readPayload(payload, false).attachments.filter(
+        (file) => publicId(account, providerId, file) === attachmentId,
+      );
+      const file = matches[0];
+      if (matches.length !== 1 || !file) throw new AdapterError("not_found");
+      const { meta, rawId } = file;
       if (meta.mimeType === "message/rfc822") throw new AdapterError("unsupported_content");
       // The declared size is only a claim, but a declared oversize is refused without a second request.
       if (meta.sizeBytes > maxBytes) throw new AdapterError("too_large");
 
       const body = asRecord(
-        await this.get(`${messagePath}/attachments/${encodeURIComponent(attachmentId)}`, token, signal, attachmentJsonLimit(maxBytes)),
+        await this.get(`${messagePath}/attachments/${encodeURIComponent(rawId)}`, token, signal, attachmentJsonLimit(maxBytes)),
       );
-      if (body === undefined) throw new AdapterError("provider_error");
+      if (body === undefined || (body.attachmentId !== undefined && body.attachmentId !== rawId)) {
+        throw new AdapterError("provider_error");
+      }
       const reported = body.size;
       if (reported !== undefined && (typeof reported !== "number" || !Number.isSafeInteger(reported) || reported < 0)) {
         throw new AdapterError("provider_error");
       }
       const bytes = decodeBase64Bounded(body.data, "base64url", maxBytes);
       if (reported !== undefined && reported !== bytes.length) throw new AdapterError("provider_error");
-      return { meta: { ...meta, sizeBytes: bytes.length }, bytes };
+      return { meta: { ...meta, attachmentId, sizeBytes: bytes.length }, bytes };
     } catch (err) {
       throw toAdapterError(err);
     }
@@ -378,7 +397,7 @@ function toSummary(account: Account, raw: unknown, expectedId: string, q: Search
   if (q.hasAttachment !== undefined) {
     hasAttachment = q.hasAttachment;
   } else if (Array.isArray(common.payload.parts)) {
-    hasAttachment = readPayload(common.payload, false).attachments.some((a) => !a.isInline);
+    hasAttachment = readPayload(common.payload, false).attachments.some((a) => !a.meta.isInline);
   } else {
     const type = (common.headers.get("content-type") ?? String(common.payload.mimeType ?? "")).toLowerCase();
     hasAttachment = type.startsWith("multipart/mixed");

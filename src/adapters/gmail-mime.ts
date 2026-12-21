@@ -19,8 +19,10 @@ const MAX_FILENAME_CHARS = 255;
 const MAX_BODY_BYTES = MAX_BODY_CHARS * 4;
 
 const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
-/** Gmail attachment IDs as accepted in a request path and listed in `get_message`. */
-export const ATTACHMENT_ID = /^[A-Za-z0-9_.=~+-]{1,2048}$/;
+/** Reserve versioned handles exclusively for MailBridge. Never accept them as Gmail path segments. */
+export function isRawAttachmentId(id: string): boolean {
+  return /^[A-Za-z0-9_.=~+-]{1,2048}$/.test(id) && id !== "." && id !== ".." && !/^mb[0-9]+\./i.test(id);
+}
 const MIME_TYPE = /^[a-z0-9!#$&^_.+-]{1,127}\/[a-z0-9!#$&^_.+-]{1,127}$/;
 const BASE64URL = /^[A-Za-z0-9_-]*={0,2}$/;
 
@@ -294,22 +296,30 @@ export function parseAddressList(value: string | undefined): Address[] {
 // MIME payload
 // ---------------------------------------------------------------------------
 
+interface GmailAttachment {
+  partId: string | undefined;
+  rawId: string;
+  meta: Omit<AttachmentMeta, "attachmentId">;
+}
+
 export interface PayloadContent {
   /** Decoded text/plain parts, joined. Undefined when the message has none. */
   text?: string;
   /** Decoded text/html parts, joined. Undefined when the message has none. */
   html?: string;
-  attachments: AttachmentMeta[];
+  attachments: GmailAttachment[];
 }
 
 interface WalkState {
   withBodies: boolean;
   parts: number;
+  partIds: Set<string>;
+  rawIds: Set<string>;
   text: string[];
   html: string[];
   textBytes: number;
   htmlBytes: number;
-  attachments: AttachmentMeta[];
+  attachments: GmailAttachment[];
 }
 
 function mimeTypeOf(part: Record<string, unknown>, headers: Map<string, string>): string {
@@ -334,6 +344,7 @@ function safeFilename(value: unknown): string {
 function addAttachment(
   state: WalkState,
   part: Record<string, unknown>,
+  partId: string | undefined,
   body: Record<string, unknown>,
   headers: Map<string, string>,
   mimeType: string,
@@ -341,16 +352,17 @@ function addAttachment(
 ): void {
   // Attachments Gmail returns without an ID cannot be fetched later, so they are not listed.
   if (body.attachmentId === undefined) return;
-  if (typeof body.attachmentId !== "string" || !ATTACHMENT_ID.test(body.attachmentId)) {
-    throw new AdapterError("provider_error");
-  }
+  if (typeof body.attachmentId !== "string" || !isRawAttachmentId(body.attachmentId)) throw new AdapterError("provider_error");
   const size = body.size;
   state.attachments.push({
-    attachmentId: body.attachmentId,
-    filename: safeFilename(part.filename),
-    mimeType,
-    sizeBytes: typeof size === "number" && Number.isSafeInteger(size) && size >= 0 ? size : 0,
-    isInline: disposition.startsWith("inline") || (headers.has("content-id") && !disposition.startsWith("attachment")),
+    partId,
+    rawId: body.attachmentId,
+    meta: {
+      filename: safeFilename(part.filename),
+      mimeType,
+      sizeBytes: typeof size === "number" && Number.isSafeInteger(size) && size >= 0 ? size : 0,
+      isInline: disposition.startsWith("inline") || (headers.has("content-id") && !disposition.startsWith("attachment")),
+    },
   });
 }
 
@@ -375,23 +387,37 @@ function addBody(state: WalkState, body: Record<string, unknown>, headers: Map<s
   (isHtml ? state.html : state.text).push(text);
 }
 
-function walk(raw: unknown, depth: number, state: WalkState): void {
+function walk(raw: unknown, depth: number, state: WalkState, collect = true): void {
   const part = asRecord(raw);
   if (part === undefined || depth > MAX_DEPTH || ++state.parts > MAX_PARTS) throw new AdapterError("provider_error");
-  const headers = readHeaders(part);
-  const body = asRecord(part.body) ?? {};
-  const mimeType = mimeTypeOf(part, headers);
-
-  if (mimeType.startsWith("multipart/")) {
-    if (Array.isArray(part.parts)) for (const child of part.parts as unknown[]) walk(child, depth + 1, state);
-    return;
+  const { partId } = part;
+  if (partId !== undefined) {
+    if (
+      typeof partId !== "string" || partId.length > 128 ||
+      (partId === "" ? depth !== 0 : !/^[0-9]+(?:\.[0-9]+)*$/.test(partId)) ||
+      state.partIds.has(partId)
+    ) throw new AdapterError("provider_error");
+    state.partIds.add(partId);
   }
+  const body = asRecord(part.body) ?? {};
+  if (typeof body.attachmentId === "string") {
+    if (state.rawIds.has(body.attachmentId)) throw new AdapterError("provider_error");
+    state.rawIds.add(body.attachmentId);
+  }
+  const headers = readHeaders(part);
+  const mimeType = mimeTypeOf(part, headers);
+  const multipart = mimeType.startsWith("multipart/");
+  // Check identity even under attached messages, without exposing their bodies or files.
+  if (Array.isArray(part.parts)) {
+    for (const child of part.parts as unknown[]) walk(child, depth + 1, state, collect && multipart);
+  }
+  if (!collect || multipart) return;
 
   const disposition = (headers.get("content-disposition") ?? "").trim().toLowerCase();
   const hasFilename = typeof part.filename === "string" && part.filename !== "";
   // An attached message (message/rfc822) is an attachment; its inner parts are never read as the body.
   if (hasFilename || disposition.startsWith("attachment") || mimeType === "message/rfc822") {
-    addAttachment(state, part, body, headers, mimeType, disposition);
+    addAttachment(state, part, partId, body, headers, mimeType, disposition);
     return;
   }
   if (mimeType === "text/plain" || mimeType === "text/html") {
@@ -399,7 +425,7 @@ function walk(raw: unknown, depth: number, state: WalkState): void {
     return;
   }
   // Other leaf parts that Gmail stores out of line (for example inline images without a file name).
-  if (body.attachmentId !== undefined) addAttachment(state, part, body, headers, mimeType, disposition);
+  if (body.attachmentId !== undefined) addAttachment(state, part, partId, body, headers, mimeType, disposition);
 }
 
 /**
@@ -408,7 +434,10 @@ function walk(raw: unknown, depth: number, state: WalkState): void {
  * Never decodes or fetches attachment content.
  */
 export function readPayload(payload: unknown, withBodies: boolean): PayloadContent {
-  const state: WalkState = { withBodies, parts: 0, text: [], html: [], textBytes: 0, htmlBytes: 0, attachments: [] };
+  const state: WalkState = {
+    withBodies, parts: 0, partIds: new Set(), rawIds: new Set(),
+    text: [], html: [], textBytes: 0, htmlBytes: 0, attachments: [],
+  };
   walk(payload, 0, state);
 
   const content: PayloadContent = { attachments: state.attachments };
