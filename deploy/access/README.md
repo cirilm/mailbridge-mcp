@@ -1,0 +1,106 @@
+# Restricted initial MailBridge creation
+
+This is an offline preparation kit for a Linux administrator. Nothing installs itself.
+Installation, identity provisioning, production access, each stage and any recovery
+require separate authorization. The wrapper has no upgrade or cleanup operation.
+
+## Prepare and review offline
+
+Use Node 22+ on a trusted workstation. Follow the renderer README for the approved
+non-secret inputs, image verification, isolated smoke tests and recovery rehearsal.
+Use a fresh private destination outside the checkout.
+
+```sh
+node --test deploy/access/checks.mjs
+node deploy/render.mjs "$INPUT_JSON" > "$OUTPUT_JSON" &&
+node deploy/access/split.mjs "$OUTPUT_JSON" "$NEW_DIRECTORY"
+```
+
+The tests use disposable local copies and a fake kubectl. The renderer contract test
+skips when the sibling renderer is absent. The synthetic fixture freezes all 15
+objects, including order, labels, commands, selectors, security contexts and references.
+Only the documented image digests, pull flag, peer labels, storage inputs and entrypoint
+can vary. Never deploy the synthetic fixture. Review fixture changes independently.
+Discard incomplete output on error. Each JSONL line is the exact stdin of one create.
+
+An administrator must independently regenerate or compare **every output byte**
+against the approved release, inspect semantics, verify SHA256SUMS independently
+and record its SHA-256 through a trusted channel. Checksums supplied alongside
+untrusted data prove no provenance. Only the pinned files are trusted on the server.
+The wrapper checks integrity and inventory consistency, without reimplementing
+the offline validator. Never run checkout code as root or accept caller uploads.
+
+## Administrator installation checklist
+
+1. Confirm the production API endpoint, CA, context `mailbridge-production` and
+   shared namespace `outlog`. Provision a dedicated short-lived identity with only
+   namespaced **list and create** on core services, persistentvolumeclaims and
+   configmaps, apps deployments, batch cronjobs, and networking.k8s.io networkpolicies
+   and ingresses. Allow standard API discovery and schema access only as required.
+   No Secrets, RBAC, Pods, logs, exec, impersonation, updates, deletes or other
+   grants. Check effective inherited rights. Never give the caller this identity.
+   Kubernetes RBAC cannot constrain create by name or enforce list filters.
+   Workload creation could indirectly read unrelated credentials or affect neighbors.
+   Require effective admission restrictions for this identity enforcing the approved
+   names, references, selectors, workload specs and host. Stop if isolation is uncertain.
+2. Verify trusted system Python 3.9+ with isolated mode, a compatible standalone
+   regular kubectl binary at `/usr/local/bin/kubectl`, strict server field validation,
+   dry-run support, API discovery and templates on a disposable equivalent system.
+   Use a self-contained kubeconfig with no exec, plugins, external files or proxy.
+   Keep the installation, parent directories and dependencies root-controlled,
+   without symlinks, writable ACLs, other writers or caller access to credentials.
+3. Install reviewed `mailbridge-deploy` as root:root mode 0755 in
+   `/usr/local/sbin/`. Create fresh local `/etc/mailbridge-deploy` root:root 0700,
+   also the private kubectl home. Install `kubeconfig`, `bootstrap.jsonl`, `app.jsonl`,
+   `ingress.jsonl`, `SHA256SUMS` and an empty regular `lock` there as single-link
+   root:root 0600 files. Verify installed bytes and ownership. Never replace the lock
+   or edit files during operation. Coordinate administrator actions under the same
+   exclusive flock. Keep cache and diagnostics private.
+4. Check sudo policy for conflicting grants, environment preservation and input/output
+   logging. Validate the reviewed fragment with visudo, install as root:root 0440
+   under `/etc/sudoers.d/mailbridge-deploy` (no dot), then validate the entire policy.
+   Verify exactly seven invocation forms and no alternate privileged access.
+   Run from a trusted directory. Remove the grant and retire credentials after use.
+
+## Operating gates
+
+The caller can use `sudo -n /usr/local/sbin/mailbridge-deploy status`, or replace
+`status` with `dry-run bootstrap`, `create bootstrap`, `dry-run app`, `create app`,
+`dry-run ingress` or `create ingress`. Status counts recognized, instance-labelled
+objects with ready Deployments. It does not certify health or ownership.
+Dry-run contacts production and requires release approval. Privately inspect
+admission results separately. The wrapper suppresses all kubectl diagnostics.
+
+Before **each** stage an administrator must recheck the full release gates in the
+renderer README, current state, prior object identities and drift, and neighbor
+health. Freeze competing changes. Automated checks cover fixed names and instance
+labels in the seven kinds, prior receipts and Deployment readiness. The host check
+examines outlog Ingress rules and TLS hosts including the matching wildcard.
+Independently verify all namespaces and route types, DNS, issuer, certificate and
+TLS Secret ownership or absence, wildcard/default routing, admission mutations,
+service accounts, Pod selectors, additive policies, CNI enforcement, capacity,
+encrypted independent fresh storage, backup retention and all project Secrets.
+Never alter another project to clear a conflict.
+
+- **bootstrap** creates four policies, two claims, bootstrap SQL ConfigMap and the
+  PostgreSQL and Valkey Services and Deployments. Verify binding behavior, database
+  initialization, authentication, persistence and isolation. A backup claim may
+  await its first consumer.
+- **app** creates the backup CronJob, app Service and Deployment. Migration runs
+  at startup. Verify schema, readiness, backup and restore, and private operations.
+- **ingress** creates only the exact Telegram webhook route. Verify TLS, negative
+  path and authentication tests and neighboring services before enabling delivery.
+
+After successful dry-run and explicit stage approval, the administrator exclusively
+creates a fresh root-only 0600 `authorized-stage` in the private directory under
+the lock. Its exact contents are the stage name, one ASCII space, the independently
+recorded lowercase 64-hex SHA-256 of SHA256SUMS and one LF. Never preauthorize
+multiple stages. Remove unused permission promptly. A valid create invocation
+that obtains the lock consumes the permit even on stage mismatch, failed integrity
+check, preflight or API error. It repeats strict server dry-run for every object
+before any create. Each successful stage writes a private digest receipt.
+
+Creation is sequential and non-atomic. Concurrent changes, admission or interruption
+can leave partial state. On any failure stop, revoke access, reconcile privately
+against the approved inventory, preserve data and seek a separate recovery decision.
+Never reset receipts, reauthorize blindly or use this mechanism for rollback.

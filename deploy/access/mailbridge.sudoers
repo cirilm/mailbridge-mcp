@@ -1,0 +1,8 @@
+Defaults!/usr/local/sbin/mailbridge-deploy env_reset, !setenv, secure_path="/usr/bin:/bin"
+claude-ro ALL=(root) NOPASSWD: NOSETENV: /usr/local/sbin/mailbridge-deploy status, \
+    /usr/local/sbin/mailbridge-deploy dry-run bootstrap, \
+    /usr/local/sbin/mailbridge-deploy dry-run app, \
+    /usr/local/sbin/mailbridge-deploy dry-run ingress, \
+    /usr/local/sbin/mailbridge-deploy create bootstrap, \
+    /usr/local/sbin/mailbridge-deploy create app, \
+    /usr/local/sbin/mailbridge-deploy create ingress

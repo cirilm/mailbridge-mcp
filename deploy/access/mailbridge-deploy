@@ -1,0 +1,184 @@
+#!/usr/bin/python3 -IS
+"""Administrator-installed, initial creation only. No imports from the checkout."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+ROOT = Path('/etc/mailbridge-deploy')
+KUBECTL = Path('/usr/local/bin/kubectl')
+OWNER = 0
+STAGES = ('bootstrap', 'app', 'ingress')
+INSTANCE = 'mailbridge-mcp'
+LABEL = 'app.kubernetes.io/instance'
+RESOURCES = {
+    'NetworkPolicy': 'networkpolicies.networking.k8s.io',
+    'PersistentVolumeClaim': 'persistentvolumeclaims',
+    'ConfigMap': 'configmaps',
+    'Service': 'services',
+    'Deployment': 'deployments.apps',
+    'CronJob': 'cronjobs.batch',
+    'Ingress': 'ingresses.networking.k8s.io',
+}
+
+
+def require(condition):
+    if not condition:
+        raise ValueError()
+
+
+def trusted(path, private=True):
+    for directory in path.parents:
+        info = directory.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == OWNER and not info.st_mode & 0o022)
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == OWNER and info.st_nlink == 1)
+    require(not info.st_mode & (0o077 if private else 0o022))
+    return path
+
+
+def read_bundle():
+    stages = {}
+    sums = b''
+    for stage, count in zip(STAGES, (11, 3, 1)):
+        filename = stage + '.jsonl'
+        data = trusted(ROOT / filename).read_bytes()
+        sums += (hashlib.sha256(data).hexdigest() + '  ' + filename + '\n').encode()
+        lines = data.splitlines(keepends=True)
+        require(len(lines) == count)
+        stages[stage] = lines
+    require(sums == trusted(ROOT / 'SHA256SUMS').read_bytes())
+    return stages, hashlib.sha256(sums).hexdigest()
+
+
+def kube(*args, data=b''):
+    command = [str(KUBECTL), '--kubeconfig', str(ROOT / 'kubeconfig'),
+               '--context', 'mailbridge-production', '-n', 'outlog', '--request-timeout=20s', *args]
+    return subprocess.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          check=True, timeout=60, close_fds=True).stdout.decode()
+
+
+def inventory(lines):
+    result = set()
+    for line in lines:
+        item = json.loads(line)
+        meta = item['metadata']
+        require(meta['namespace'] == 'outlog' and meta['labels'][LABEL] == INSTANCE)
+        result.add((item['kind'], meta['name']))
+    require(len(result) == len(lines))
+    return result
+
+
+# Only emit fixed-name/instance matches and a conflict sentinel. Never relay
+# arbitrary API output, including admission errors, annotations or host lists.
+def query(kind, names, check_host):
+    matches = ' '.join(json.dumps(name) for name in sorted(names))
+    template = (
+        '{{range .items}}{{$ours := false}}{{with .metadata.labels}}'
+        '{{if eq (index . "app.kubernetes.io/instance") "mailbridge-mcp"}}{{$ours = true}}{{end}}{{end}}'
+        '{{if or $ours (eq .metadata.name ' + matches + ')}}'
+        '{{.metadata.name}} {{if and $ours (not .metadata.deletionTimestamp)}}'
+    )
+    if kind == 'Deployment':
+        template += ('{{if and (eq .metadata.generation .status.observedGeneration) '
+                     '(eq (print .status.readyReplicas) "1") (eq (print .status.updatedReplicas) "1") '
+                     '(eq (print .status.availableReplicas) "1")}}ok{{else}}blocked{{end}}')
+    else:
+        template += 'ok'
+    template += '{{else}}blocked{{end}}{{"\\n"}}{{end}}'
+    if kind == 'Ingress' and check_host:
+        conflict = '{{if or (not .) (eq . "mailbridge.outlog.eu" "*.outlog.eu")}}conflict{{"\\n"}}{{end}}'
+        template += ('{{range .spec.rules}}{{with .host}}' + conflict +
+                     '{{else}}conflict{{"\\n"}}{{end}}{{end}}'
+                     '{{range .spec.tls}}{{range .hosts}}' + conflict + '{{end}}{{end}}')
+    output = 'go-template=' + template + '{{end}}'
+    if kind == 'Ingress' and check_host:
+        return kube('get', RESOURCES[kind], '-o', output).splitlines()
+    filters = [('-l', LABEL + '=' + INSTANCE)]
+    filters.extend(('--field-selector', 'metadata.name=' + name) for name in sorted(names))
+    rows = []
+    for selector in filters:
+        rows.extend(kube('get', RESOURCES[kind], *selector, '-o', output).splitlines())
+    return rows
+
+
+def preflight(all_objects, previous, status):
+    found = set()
+    blocked = False
+    for kind in RESOURCES:
+        names = {name for resource, name in all_objects if resource == kind}
+        require(names)
+        for row in query(kind, names, not status):
+            name, _, state = row.partition(' ')
+            if state != 'ok' or name not in names:
+                blocked = True
+            else:
+                found.add((kind, name))
+    if status:
+        print(f'{len(found)}/15 matching objects present (Deployments must be ready)')
+        if blocked:
+            print('Conflict or unready object detected')
+        return
+    require(not blocked and found == previous)
+
+
+def run():
+    args = sys.argv[1:]
+    status = args == ['status']
+    require(status or (len(args) == 2 and args[0] in ('dry-run', 'create') and args[1] in STAGES))
+    require(os.geteuid() == OWNER)
+    os.umask(0o077)
+    os.chdir('/')
+    os.environ.clear()
+    os.environ.update(PATH='/usr/bin:/bin', HOME=str(ROOT), LANG='C')
+    require(stat.S_IMODE(ROOT.lstat().st_mode) == 0o700)
+    with trusted(ROOT / 'lock').open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        creating = args[0] == 'create'
+        if creating:
+            permit = trusted(ROOT / 'authorized-stage')
+            authorization = permit.read_bytes()
+            permit.unlink()  # Burn before validation, preflight or any API call.
+            directory = os.open(ROOT, os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        stages, digest = read_bundle()
+        trusted(ROOT / 'kubeconfig')
+        trusted(KUBECTL, private=False)
+        objects = inventory(sum(stages.values(), []))
+        if status:
+            return preflight(objects, set(), True)
+        stage = args[1]
+        index = STAGES.index(stage)
+        if creating:
+            require(authorization == f'{stage} {digest}\n'.encode())
+        previous = set()
+        for i, name in enumerate(STAGES):
+            receipt = ROOT / (name + '.done')
+            if i < index:
+                require(trusted(receipt).read_bytes() == digest.encode())
+                previous.update(inventory(stages[name]))
+            else:
+                require(not os.path.lexists(receipt))
+        preflight(objects, previous, False)
+        for line in stages[stage]:
+            kube('create', '--validate=strict', '--dry-run=server', '-f', '-', data=line)
+        if creating:
+            for line in stages[stage]:
+                kube('create', '--validate=strict', '-f', '-', data=line)
+            with (ROOT / (stage + '.done')).open('xb') as receipt:
+                receipt.write(digest.encode())
+        print('Stage complete')
+
+
+if __name__ == '__main__':
+    try:
+        run()
+    except Exception:
+        sys.exit('Deployment stopped. Administrator inspection required.')
