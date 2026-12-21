@@ -107,8 +107,10 @@ function outcomeNote(outcome: FinalOutcome): string {
  * A button press is honoured only when the delivery recorded for that exact message (approval, owner, chat,
  * message and Telegram sender) matches the callback and the owner's current private binding. Every mismatch is
  * answered with the same fixed text, so nothing reveals whether an approval exists. The decision sink then
- * rechecks all of it again inside its own transaction. Handling is time-bounded: after the deadline the
- * callback gets a single "still processing" answer, and a late result is not answered twice.
+ * rechecks all of it again inside its own transaction. An expired pending approval is closed only by a
+ * conditional pending-to-expired update. After the deadline the callback gets a single "still processing"
+ * answer, a late result is not answered twice, and the update stays in flight until the slow work settles.
+ * The message is only edited to close it, never to show an interim state.
  */
 export function createUpdateHandler(deps: UpdateHandlerDeps): (update: unknown) => Promise<void> {
   const timeoutMs = deps.handlingTimeoutMs ?? DEFAULT_HANDLING_TIMEOUT_MS;
@@ -147,6 +149,25 @@ export function createUpdateHandler(deps: UpdateHandlerDeps): (update: unknown) 
       deps.log.warn({}, "telegram binding failed");
       await reply(who.chatId, TEXT.bindFailed);
     }
+  }
+
+  /**
+   * Moves an expired pending intent to `expired` with one conditional update and returns the intent's status as
+   * the database has it now: `expired` when this call or another writer closed it, or whatever else it became.
+   */
+  async function expireIfDue(approvalId: string, userId: string): Promise<string | undefined> {
+    const moved = await deps.pool.query<{ status: string }>(
+      `UPDATE send_intents SET status = 'expired'
+       WHERE approval_id = $1 AND user_id = $2 AND status = 'pending' AND expires_at <= clock_timestamp()
+       RETURNING status`,
+      [approvalId, userId],
+    );
+    if (moved.rows[0] !== undefined) return moved.rows[0].status;
+    const current = await deps.pool.query<{ status: string }>(
+      "SELECT status FROM send_intents WHERE approval_id = $1 AND user_id = $2",
+      [approvalId, userId],
+    );
+    return current.rows[0]?.status;
   }
 
   async function onCallback(query: Json): Promise<void> {
@@ -213,12 +234,21 @@ export function createUpdateHandler(deps: UpdateHandlerDeps): (update: unknown) 
       }
       if (row.status === "approved" || row.status === "sending") {
         await answer(TEXT.alreadyApproved);
-        await deps.ui.showDecided(approvalId, delivery);
         return;
       }
       if (row.expired) {
-        await answer(TEXT.expired);
-        await deps.ui.finalize(approvalId, "expired").catch(() => undefined);
+        // The snapshot above is not authoritative. Only the conditional pending-to-expired update, or a fresh
+        // read of what another writer did meanwhile, decides how the message is closed.
+        const status = await expireIfDue(approvalId, row.user_id);
+        const settled = status === undefined ? undefined : outcomeOf(status);
+        if (settled !== undefined) {
+          await answer(outcomeNote(settled));
+          await deps.ui.finalize(approvalId, settled).catch(() => undefined);
+        } else if (status === "approved" || status === "sending") {
+          await answer(TEXT.alreadyApproved);
+        } else {
+          await answer(TEXT.notProcessed);
+        }
         return;
       }
 
@@ -235,8 +265,8 @@ export function createUpdateHandler(deps: UpdateHandlerDeps): (update: unknown) 
         return;
       }
       await answer(decision === "approve" ? TEXT.approved : TEXT.rejected);
-      if (decision === "approve") await deps.ui.showDecided(approvalId, delivery);
-      else await deps.ui.finalize(approvalId, "rejected").catch(() => undefined);
+      // An approval is closed by whoever reports the send result; editing the message here could overwrite it.
+      if (decision === "reject") await deps.ui.finalize(approvalId, "rejected").catch(() => undefined);
     };
 
     let timer: NodeJS.Timeout | undefined;
@@ -248,7 +278,12 @@ export function createUpdateHandler(deps: UpdateHandlerDeps): (update: unknown) 
       await answer(TEXT.notProcessed);
     });
     try {
-      if ((await Promise.race([work.then(() => "done" as const), deadline])) === "late") await answer(TEXT.stillProcessing);
+      if ((await Promise.race([work.then(() => "done" as const), deadline])) === "late") {
+        await answer(TEXT.stillProcessing);
+        // The slow work is not abandoned: the caller (and so the webhook's in-flight slot) stays occupied until it
+        // settles. Its own answers are suppressed, so the callback is answered exactly once.
+        await work;
+      }
     } finally {
       clearTimeout(timer);
     }

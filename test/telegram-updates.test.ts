@@ -22,9 +22,8 @@ describe("button presses", () => {
     ]);
     expect(lastAnswer(h)).toBe("Approved. Sending…");
     expect(h.transport.answers).toHaveLength(1);
-    // The buttons go away, but nothing is finalized: the send result is not known yet.
-    expect(h.transport.edits).toHaveLength(1);
-    expect(h.transport.edits[0]?.text).toMatch(/Waiting for the send result/);
+    // Nothing is edited or finalized: the send result is not known yet, and an interim edit could overwrite it.
+    expect(h.transport.edits).toHaveLength(0);
     expect(h.db.deliveries.get("ap-1")?.outcome).toBeNull();
   });
 
@@ -138,6 +137,59 @@ describe("button presses", () => {
     expect(h.db.deliveries.get("ap-1")?.outcome).toBe("expired");
   });
 
+  it("closes an expired approval only through the conditional pending-to-expired update", async () => {
+    const h = await delivered();
+    h.db.now += 600_001;
+    await h.tg.handleUpdate(callbackUpdate({}));
+    expect(h.db.intents.get("ap-1")?.status).toBe("expired");
+    expect(h.db.deliveries.get("ap-1")?.outcome).toBe("expired");
+    const update = h.db.statements.findIndex((s) => s.startsWith("UPDATE send_intents SET status = 'expired'"));
+    const finalize = h.db.statements.findIndex((s) => s.startsWith("UPDATE telegram_deliveries SET outcome"));
+    expect(update).toBeGreaterThan(-1);
+    expect(finalize).toBeGreaterThan(update);
+    expect(h.db.statements.find((s) => s.startsWith("UPDATE send_intents"))).toMatch(/status = 'pending' AND expires_at <= clock_timestamp\(\)/);
+  });
+
+  it("does not record expiry when another writer closed the intent after the snapshot", async () => {
+    const h = await delivered();
+    h.db.now += 600_001;
+    // pending moves to failed between the lookup and the conditional update: the update matches nothing.
+    h.db.before(/^UPDATE send_intents SET status = 'expired'/, () => {
+      h.db.intents.get("ap-1")!.status = "failed";
+    });
+    await h.tg.handleUpdate(callbackUpdate({}));
+    expect(h.db.intents.get("ap-1")?.status).toBe("failed");
+    expect(h.db.deliveries.get("ap-1")?.outcome).toBe("failed");
+    expect(h.transport.edits.at(-1)?.text).toBe(finalText("failed", "ap-1"));
+    expect(lastAnswer(h)).toBe("This request has already been handled.");
+    expect(h.sink.calls).toHaveLength(0);
+  });
+
+  it("finalizes nothing when the database does not consider the pending intent expired", async () => {
+    const h = await delivered();
+    h.db.now += 600_001;
+    // The snapshot said expired, the authoritative update disagrees (clock skew): the intent stays pending.
+    h.db.before(/^UPDATE send_intents SET status = 'expired'/, () => {
+      h.db.intents.get("ap-1")!.expires_ms = h.db.now + 60_000;
+    });
+    await h.tg.handleUpdate(callbackUpdate({}));
+    expect(h.db.intents.get("ap-1")?.status).toBe("pending");
+    expect(h.db.deliveries.get("ap-1")?.outcome).toBeNull();
+    expect(h.transport.edits).toHaveLength(0);
+    expect(lastAnswer(h)).toBe("This request could not be processed. It may have expired or already been handled.");
+  });
+
+  it("finalizes nothing when the expiry update fails", async () => {
+    const h = await delivered();
+    h.db.now += 600_001;
+    h.db.failOn(/^UPDATE send_intents SET status = 'expired'/);
+    await h.tg.handleUpdate(callbackUpdate({}));
+    expect(h.db.intents.get("ap-1")?.status).toBe("pending");
+    expect(h.db.deliveries.get("ap-1")?.outcome).toBeNull();
+    expect(lastAnswer(h)).toBe("This request could not be processed. It may have expired or already been handled.");
+    expect(h.sink.calls).toHaveLength(0);
+  });
+
   it("still answers the press when editing the message fails after a decision", async () => {
     const h = await delivered();
     h.transport.failEdit = true;
@@ -154,11 +206,55 @@ describe("button presses", () => {
         h.sink.calls.push(input);
         release = resolve;
       });
-    await h.tg.handleUpdate(callbackUpdate({}));
+    let settled = false;
+    const handling = h.tg.handleUpdate(callbackUpdate({})).then(() => void (settled = true));
+    await new Promise((r) => setTimeout(r, 60));
     expect(h.transport.answers.map((a) => a.text)).toEqual(["Still processing. Check the message in a moment."]);
+    // The slow work still runs, so the update (and the webhook slot it occupies) is not finished.
+    expect(settled).toBe(false);
     release();
-    await new Promise((r) => setTimeout(r, 20));
+    await handling;
+    expect(settled).toBe(true);
     expect(h.transport.answers).toHaveLength(1);
+  });
+
+  it("never edits the message to an interim state, so a synchronous final result is never overwritten", async () => {
+    const h = await delivered();
+    // Like a coordinator that sends at once: the sink approves and the final result is reported before it returns.
+    const approve = h.sink.onDecision.bind(h.sink);
+    h.sink.onDecision = async (input) => {
+      await approve(input);
+      await h.tg.channel.finalize("ap-1", "sent");
+    };
+    await h.tg.handleUpdate(callbackUpdate({ data: "a:ap-1" }));
+    expect(h.transport.edits).toEqual([{ chatId: OWNER.tg, messageId: "100", text: finalText("sent", "ap-1") }]);
+    expect(h.db.deliveries.get("ap-1")?.outcome).toBe("sent");
+  });
+
+  it("never overwrites a concurrent final result with an interim edit after an approve press", async () => {
+    const h = await delivered();
+    // The send result lands while the press is still being handled, after the sink returned and before the answer.
+    const approve = h.sink.onDecision.bind(h.sink);
+    h.sink.onDecision = async (input) => {
+      await approve(input);
+      setTimeout(() => void h.tg.channel.finalize("ap-1", "failed"), 0);
+    };
+    const answerOnce = h.transport.answerCallback.bind(h.transport);
+    h.transport.answerCallback = async (input) => {
+      await new Promise((r) => setTimeout(r, 20));
+      await answerOnce(input);
+    };
+    await h.tg.handleUpdate(callbackUpdate({ data: "a:ap-1" }));
+    expect(h.transport.edits.map((e) => e.text)).toEqual([finalText("failed", "ap-1")]);
+  });
+
+  it("answers a repeated press on an approved intent without editing the message", async () => {
+    const h = await delivered();
+    h.db.intents.get("ap-1")!.status = "sending";
+    await h.tg.handleUpdate(callbackUpdate({ data: "a:ap-1" }));
+    expect(lastAnswer(h)).toBe("Already approved. Waiting for the send result.");
+    expect(h.transport.edits).toHaveLength(0);
+    expect(h.sink.calls).toHaveLength(0);
   });
 
   it("survives a failing answer call and a failing lookup", async () => {

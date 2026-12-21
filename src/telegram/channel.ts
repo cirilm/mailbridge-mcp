@@ -1,10 +1,17 @@
+import type pg from "pg";
 import type { ApprovalChannel } from "./approval.js";
-import { TELEGRAM_ID, TelegramApprovalError, bounded, isUniqueViolation } from "./errors.js";
-import { approvalText, decidedText, finalText, staleText, type FinalOutcome } from "./format.js";
+import { TELEGRAM_ID, TelegramApprovalError, bounded } from "./errors.js";
+import { approvalText, finalText, staleText, type FinalOutcome } from "./format.js";
 import type { PgPool } from "./pg.js";
 import type { TelegramTransport } from "./transport.js";
 
 export const DEFAULT_TRANSPORT_TIMEOUT_MS = 10_000;
+
+/** Lock and statement timeouts surface as the fixed `timeout`; every other failure is passed on unchanged. */
+function failure(error: unknown): unknown {
+  const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+  return code === "55P03" || code === "57014" ? new TelegramApprovalError("timeout") : error;
+}
 
 /** Approval IDs travel in `callback_data` (64 bytes at most): `a:<id>` approves, `r:<id>` rejects. */
 export const APPROVAL_ID = /^[A-Za-z0-9_-]{1,62}$/;
@@ -27,9 +34,16 @@ export interface Delivery {
   messageId: string;
 }
 
+/** The slice of a pooled connection the delivery uses. */
+type Db = pg.PoolClient;
+
 /**
  * The Telegram side of an approval, shared by the channel and the update handler: send the prompt and record the
- * delivery, show the interim "decision received" state, and finalize the message exactly once.
+ * delivery, and finalize the message exactly once.
+ *
+ * The message is edited only to close it. A "decision received" edit in between could overwrite a final result
+ * that a synchronous or concurrent sender already wrote, so a pressed Approve button simply stays until the final
+ * edit removes it; a second press is answered "already approved" and decides nothing.
  */
 export class DeliveryUi {
   constructor(
@@ -48,14 +62,17 @@ export class DeliveryUi {
     }
   }
 
-  async showDecided(approvalId: string, delivery: Delivery): Promise<void> {
-    await this.edit(delivery, decidedText(approvalId));
-  }
-
   async showFinal(approvalId: string, delivery: Delivery, outcome: FinalOutcome): Promise<void> {
     await this.edit(delivery, finalText(outcome, approvalId));
   }
 
+  /**
+   * One prompt per approval, across callers and replicas. The work runs in a transaction that holds a PostgreSQL
+   * advisory lock on the approval, and every statement of it uses that one connection, so waiting callers can
+   * never starve the lock holder of a pooled connection. Under the lock the delivery and the intent are read
+   * again before the single, bounded Telegram call. Waiters give up after a bounded time instead of queueing
+   * forever.
+   */
   async request(req: Parameters<ApprovalChannel["requestApproval"]>[0]): Promise<void> {
     if (
       typeof req.approvalId !== "string" ||
@@ -77,7 +94,45 @@ export class DeliveryUi {
       throw new TelegramApprovalError("invalid_request");
     }
 
-    const found = await this.pool.query<IntentRow>(
+    // The holder spends at most a send, a recording and a button removal; waiters may wait for that long.
+    const waitMs = this.timeoutMs * 3;
+    const db = await this.connect(waitMs);
+    let open = false;
+    let broken = false;
+    try {
+      await db.query("BEGIN");
+      open = true;
+      await db.query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)", [`${waitMs}ms`]);
+      await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`mailbridge:telegram-approval:${req.approvalId}`]);
+      await this.requestLocked(db, req, () => db.query("COMMIT").then(() => void (open = false)));
+    } catch (error) {
+      throw failure(error);
+    } finally {
+      if (open) {
+        try {
+          await db.query("ROLLBACK");
+        } catch {
+          broken = true;
+        }
+      }
+      // A connection that could not be rolled back is destroyed rather than returned to the pool with a lock.
+      db.release(broken ? true : undefined);
+    }
+  }
+
+  /** A pooled connection, waiting at most `ms`. A connection that arrives after that is released again. */
+  private async connect(ms: number): Promise<Db> {
+    const pending = this.pool.connect();
+    try {
+      return await bounded(pending, ms);
+    } catch (error) {
+      pending.then((late) => late.release(), () => undefined);
+      throw failure(error);
+    }
+  }
+
+  private async requestLocked(db: Db, req: Parameters<ApprovalChannel["requestApproval"]>[0], commit: () => Promise<void>): Promise<void> {
+    const found = await db.query<IntentRow>(
       `SELECT s.status, s.draft_id, (s.expires_at > clock_timestamp()) AS live,
               (extract(epoch FROM s.expires_at) * 1000)::bigint AS expires_ms,
               u.telegram_user_id, u.telegram_chat
@@ -100,7 +155,7 @@ export class DeliveryUi {
     }
 
     // Idempotent: one prompt per approval, so a retried request never produces a second set of buttons.
-    if (await this.hasDelivery(req.approvalId)) return;
+    if (await this.hasDelivery(db, req.approvalId)) return;
 
     const expiresAt = Number(intent.expires_ms);
     let sent: { chatId: string; messageId: string };
@@ -137,21 +192,25 @@ export class DeliveryUi {
     }
 
     try {
-      await this.pool.query(
+      const recorded = await db.query(
         `INSERT INTO telegram_deliveries (approval_id, user_id, telegram_user_id, chat_id, message_id)
-         VALUES ($1, $2, $3, $4, $5)`,
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (approval_id) DO NOTHING
+         RETURNING approval_id`,
         [req.approvalId, req.userId, intent.telegram_user_id, chatId, sent.messageId],
       );
-    } catch (error) {
+      await commit();
+      // Another writer recorded a delivery first: ours is a stray message whose buttons can never be honoured.
+      if (recorded.rows.length === 0) await this.edit(placed, staleText());
+    } catch {
       // The buttons on a message with no delivery row can never be honoured, so take them away.
       await this.edit(placed, staleText());
-      if (isUniqueViolation(error) && (await this.hasDelivery(req.approvalId).catch(() => false))) return;
       throw new TelegramApprovalError("delivery_not_recorded");
     }
   }
 
-  private async hasDelivery(approvalId: string): Promise<boolean> {
-    const r = await this.pool.query("SELECT 1 FROM telegram_deliveries WHERE approval_id = $1", [approvalId]);
+  private async hasDelivery(db: Db, approvalId: string): Promise<boolean> {
+    const r = await db.query("SELECT 1 FROM telegram_deliveries WHERE approval_id = $1", [approvalId]);
     return r.rows.length > 0;
   }
 

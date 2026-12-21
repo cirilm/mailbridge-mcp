@@ -17,7 +17,9 @@ function hashCode(code: string): string {
  * Consuming deletes the code and binds `telegram_user_id` and `telegram_chat` in one transaction, only for a
  * private chat whose sender and chat identifiers are equal. A user who is already bound, or a Telegram
  * account that is bound to another user, is never rebound; the code is still spent so it cannot be replayed.
- * Expiry is judged by the database clock. The legacy chat column alone never authorizes anything.
+ * That includes the loser of a race for the same Telegram account: the bind runs under a savepoint, so the
+ * unique violation undoes only the bind while the code deletion still commits. Expiry is judged by the
+ * database clock. The legacy chat column alone never authorizes anything.
  */
 export function createBindingService(pool: PgPool): TelegramBindingService {
   return {
@@ -60,21 +62,31 @@ export function createBindingService(pool: PgPool): TelegramBindingService {
           await client.query("ROLLBACK");
           return "invalid";
         }
-        const bound = await client.query(
-          `UPDATE users SET telegram_user_id = $2, telegram_chat = $2
-           WHERE user_id = $1 AND telegram_user_id IS NULL
-             AND NOT EXISTS (SELECT 1 FROM users o WHERE o.telegram_user_id = $2)`,
-          [userId, sender.userId],
-        );
+        // A concurrent bind of the same Telegram account makes this statement wait for the other transaction
+        // and then fail with a unique violation. Undo only the bind, so the code stays spent either way.
+        await client.query("SAVEPOINT bind");
+        let outcome: "bound" | "invalid";
+        try {
+          const bound = await client.query(
+            `UPDATE users SET telegram_user_id = $2, telegram_chat = $2
+             WHERE user_id = $1 AND telegram_user_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM users o WHERE o.telegram_user_id = $2)`,
+            [userId, sender.userId],
+          );
+          outcome = bound.rowCount === 1 ? "bound" : "invalid";
+        } catch (error) {
+          if (!isUniqueViolation(error)) throw error;
+          await client.query("ROLLBACK TO SAVEPOINT bind");
+          outcome = "invalid";
+        }
         await client.query("COMMIT");
-        return bound.rowCount === 1 ? "bound" : "invalid";
+        return outcome;
       } catch (error) {
         try {
           await client.query("ROLLBACK");
         } catch {
           // The connection is already unusable; releasing it below discards it.
         }
-        if (isUniqueViolation(error)) return "invalid";
         throw error;
       } finally {
         client.release();

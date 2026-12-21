@@ -34,6 +34,7 @@ export interface DeliveryRow {
   finalized_at: number | null;
 }
 
+type Undo = () => void;
 const norm = (sql: string): string => sql.replace(/\s+/g, " ").trim();
 
 export class FakePg {
@@ -65,52 +66,164 @@ export class FakePg {
     this.hooks.push({ match, run });
   }
 
+  /** Connections handed out right now, the most at once, and the pool's size limit (default unlimited). */
+  inUse = 0;
+  peakInUse = 0;
+  maxClients = Number.POSITIVE_INFINITY;
+  /** Connections released with the destroy flag, which a real pool discards instead of reusing. */
+  destroyed = 0;
+  get locksHeld(): number {
+    return this.advisory.size;
+  }
+  private clientWaiters: (() => void)[] = [];
+  private advisory = new Map<string, { owner: object; waiters: (() => void)[] }>();
+
   pool(): PgPool {
     const fake = this;
     return {
-      query: (text: string, params?: unknown[]) => fake.exec(text, params ?? []),
-      connect: async () => fake.client(),
+      query: async (text: string, params?: unknown[]) => {
+        await fake.lease();
+        try {
+          return await fake.exec(text, params ?? []);
+        } finally {
+          fake.giveBack();
+        }
+      },
+      connect: async () => {
+        await fake.lease();
+        return fake.client();
+      },
     } as unknown as PgPool;
   }
 
+  private async lease(): Promise<object> {
+    while (this.inUse >= this.maxClients) await new Promise<void>((resolve) => this.clientWaiters.push(resolve));
+    this.inUse += 1;
+    this.peakInUse = Math.max(this.peakInUse, this.inUse);
+    return {};
+  }
+
+  private giveBack(): void {
+    this.inUse -= 1;
+    this.clientWaiters.shift()?.();
+  }
+
+  private unlockAll(owner: object): void {
+    for (const [key, lock] of [...this.advisory]) {
+      if (lock.owner !== owner) continue;
+      this.advisory.delete(key);
+      for (const wake of lock.waiters.splice(0)) wake();
+    }
+  }
+
+  private async advisoryLock(key: string, owner: object): Promise<void> {
+    for (;;) {
+      const held = this.advisory.get(key);
+      if (held === undefined || held.owner === owner) {
+        this.advisory.set(key, { owner, waiters: [] });
+        return;
+      }
+      await new Promise<void>((resolve) => held.waiters.push(resolve));
+    }
+  }
+
+  /** Writes made inside a transaction record how to undo themselves, so concurrent transactions do not clobber each other. */
+  private set<T>(map: Map<string, T>, key: string, value: T, journal?: Undo[]): void {
+    const had = map.has(key);
+    const prev = map.get(key);
+    map.set(key, value);
+    journal?.push(() => void (had ? map.set(key, prev as T) : map.delete(key)));
+  }
+
+  private del<T>(map: Map<string, T>, key: string, journal?: Undo[]): void {
+    const prev = map.get(key);
+    if (map.delete(key)) journal?.push(() => void map.set(key, prev as T));
+  }
+
+  private patch<T extends object>(row: T, change: Partial<T>, journal?: Undo[]): void {
+    const prev = { ...row };
+    Object.assign(row, change);
+    journal?.push(() => void Object.assign(row, prev));
+  }
+
   private client(): unknown {
-    let snapshot: { users: Map<string, UserRow>; codes: FakePg["codes"] } | undefined;
+    let journal: Undo[] | undefined;
+    let savepoint = 0;
+    let released = false;
+    const owner = {};
     const fake = this;
+    const undoTo = (mark: number) => {
+      while (journal !== undefined && journal.length > mark) journal.pop()?.();
+    };
+    const end = () => {
+      journal = undefined;
+      fake.unlockAll(owner);
+    };
     return {
       query: async (text: string, params?: unknown[]) => {
         const sql = norm(text);
+        fake.statements.push(sql);
+        const none = { rows: [], rowCount: 0 };
+        if (/^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|ROLLBACK TO SAVEPOINT)\b/.test(sql)) await fake.runFaults(sql);
         if (sql === "BEGIN") {
-          snapshot = {
-            users: new Map([...fake.users].map(([k, v]) => [k, { ...v }])),
-            codes: new Map([...fake.codes].map(([k, v]) => [k, { ...v }])),
-          };
-          return { rows: [], rowCount: 0 };
+          journal = [];
+          return none;
         }
         if (sql === "COMMIT") {
-          snapshot = undefined;
-          return { rows: [], rowCount: 0 };
+          end();
+          return none;
         }
         if (sql === "ROLLBACK") {
-          if (snapshot !== undefined) {
-            fake.users = snapshot.users;
-            fake.codes = snapshot.codes;
-          }
-          snapshot = undefined;
-          return { rows: [], rowCount: 0 };
+          undoTo(0);
+          end();
+          return none;
         }
-        return fake.exec(text, params ?? []);
+        if (sql === "SAVEPOINT bind") {
+          savepoint = journal?.length ?? 0;
+          return none;
+        }
+        if (sql === "ROLLBACK TO SAVEPOINT bind") {
+          undoTo(savepoint);
+          return none;
+        }
+        if (sql.startsWith("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)")) {
+          return { rows: [{}], rowCount: 1 };
+        }
+        if (sql.startsWith("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")) {
+          await fake.runFaults(sql);
+          await fake.advisoryLock(String(params?.[0]), owner);
+          return { rows: [{}], rowCount: 1 };
+        }
+        return fake.exec(text, params ?? [], journal, false);
       },
-      release: () => undefined,
+      release: (destroy?: unknown) => {
+        if (released) throw new Error("client released twice");
+        released = true;
+        if (destroy !== undefined && destroy !== false) fake.destroyed += 1;
+        // A released connection ends its transaction and drops its locks, as the real server does.
+        undoTo(0);
+        end();
+        fake.giveBack();
+      },
     };
   }
 
-  private async exec(text: string, p: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number }> {
-    const sql = norm(text);
-    this.statements.push(sql);
+  private async runFaults(sql: string): Promise<void> {
     const hook = this.hooks.findIndex((h) => h.match.test(sql));
     if (hook >= 0) this.hooks.splice(hook, 1)[0]?.run();
     const failure = this.failures.findIndex((f) => f.match.test(sql));
     if (failure >= 0) throw this.failures.splice(failure, 1)[0]?.error;
+  }
+
+  private async exec(
+    text: string,
+    p: unknown[],
+    journal?: Undo[],
+    record = true,
+  ): Promise<{ rows: Record<string, unknown>[]; rowCount: number }> {
+    const sql = norm(text);
+    if (record) this.statements.push(sql);
+    await this.runFaults(sql);
     await Promise.resolve();
     const ok = (rows: Record<string, unknown>[] = [], rowCount = rows.length) => ({ rows, rowCount });
     const unique = () => Object.assign(new Error("duplicate key"), { code: "23505" });
@@ -119,14 +232,14 @@ export class FakePg {
       const [userId, hash] = p as [string, string];
       const user = this.users.get(userId);
       if (user === undefined || user.telegram_user_id !== null) return ok();
-      this.codes.set(userId, { code_hash: hash, created_ms: this.now, expires_ms: this.now + 600_000 });
+      this.set(this.codes, userId, { code_hash: hash, created_ms: this.now, expires_ms: this.now + 600_000 }, journal);
       return ok([{ expires_ms: String(this.now + 600_000) }]);
     }
     if (sql.startsWith("DELETE FROM telegram_binding_codes WHERE code_hash = $1 AND expires_at > clock_timestamp() RETURNING user_id")) {
       const [hash] = p as [string];
       for (const [userId, c] of this.codes) {
         if (c.code_hash === hash && c.expires_ms > this.now) {
-          this.codes.delete(userId);
+          this.del(this.codes, userId, journal);
           return ok([{ user_id: userId }]);
         }
       }
@@ -137,8 +250,7 @@ export class FakePg {
       const user = this.users.get(userId);
       const taken = [...this.users.values()].some((u) => u.telegram_user_id === telegramId);
       if (user === undefined || user.telegram_user_id !== null || taken) return ok([], 0);
-      user.telegram_user_id = telegramId;
-      user.telegram_chat = telegramId;
+      this.patch(user, { telegram_user_id: telegramId, telegram_chat: telegramId }, journal);
       return ok([], 1);
     }
     if (sql.startsWith("SELECT s.status, s.draft_id,")) {
@@ -162,22 +274,36 @@ export class FakePg {
     }
     if (sql.startsWith("INSERT INTO telegram_deliveries")) {
       const [approvalId, userId, telegramId, chatId, messageId] = p as string[] as [string, string, string, string, string];
-      if (this.deliveries.has(approvalId)) throw unique();
+      if (this.deliveries.has(approvalId)) {
+        if (sql.includes("ON CONFLICT (approval_id) DO NOTHING RETURNING approval_id")) return ok();
+        throw unique();
+      }
       if ([...this.deliveries.values()].some((d) => d.chat_id === chatId && d.message_id === messageId)) throw unique();
       const intent = this.intents.get(approvalId);
       const user = this.users.get(userId);
       if (intent?.user_id !== userId || user?.telegram_user_id !== telegramId || user.telegram_chat !== chatId) {
         throw Object.assign(new Error("foreign key"), { code: "23503" });
       }
-      this.deliveries.set(approvalId, { user_id: userId, telegram_user_id: telegramId, chat_id: chatId, message_id: messageId, outcome: null, finalized_at: null });
-      return ok([], 1);
+      this.set(this.deliveries, approvalId, { user_id: userId, telegram_user_id: telegramId, chat_id: chatId, message_id: messageId, outcome: null, finalized_at: null }, journal);
+      return ok([{ approval_id: approvalId }], 1);
+    }
+    if (sql.startsWith("UPDATE send_intents SET status = 'expired' WHERE approval_id = $1 AND user_id = $2 AND status = 'pending' AND expires_at <= clock_timestamp() RETURNING status")) {
+      const [approvalId, userId] = p as [string, string];
+      const intent = this.intents.get(approvalId);
+      if (intent === undefined || intent.user_id !== userId || intent.status !== "pending" || intent.expires_ms > this.now) return ok();
+      this.patch(intent, { status: "expired" }, journal);
+      return ok([{ status: "expired" }]);
+    }
+    if (sql === "SELECT status FROM send_intents WHERE approval_id = $1 AND user_id = $2") {
+      const [approvalId, userId] = p as [string, string];
+      const intent = this.intents.get(approvalId);
+      return intent === undefined || intent.user_id !== userId ? ok() : ok([{ status: intent.status }]);
     }
     if (sql.startsWith("UPDATE telegram_deliveries SET outcome = $2, finalized_at = clock_timestamp() WHERE approval_id = $1 AND finalized_at IS NULL RETURNING chat_id, message_id")) {
       const [approvalId, outcome] = p as [string, string];
       const d = this.deliveries.get(approvalId);
       if (d === undefined || d.finalized_at !== null) return ok();
-      d.outcome = outcome;
-      d.finalized_at = this.now;
+      this.patch(d, { outcome, finalized_at: this.now }, journal);
       return ok([{ chat_id: d.chat_id, message_id: d.message_id }]);
     }
     if (sql.startsWith("SELECT d.user_id, d.telegram_user_id, d.chat_id, d.message_id, d.outcome,")) {

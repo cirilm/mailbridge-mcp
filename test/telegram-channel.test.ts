@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { approvalText, clip, finalText } from "../src/telegram/format.js";
 import { botApiTransport } from "../src/telegram/transport.js";
-import { FakePg, NOW, OWNER, harness, requestFor } from "./telegram-fakes.js";
+import { FakePg, NOW, OWNER, type FakeTransport, harness, requestFor } from "./telegram-fakes.js";
 
 describe("approval text", () => {
   const base = { approvalId: "ap-1", accountLabel: "Work", accountAddress: "me@example.test", recipients: ["a@example.test"], bccCount: 0, subject: "Hi", attachmentNames: [], expiresAt: NOW + 600_000 };
@@ -185,6 +185,186 @@ describe("requestApproval", () => {
     const { transport, tg } = harness({ transportTimeoutMs: 20 });
     transport.sendMessage = () => new Promise(() => undefined);
     await expect(tg.channel.requestApproval(requestFor("ap-1"))).rejects.toMatchObject({ code: "transport_failed" });
+  });
+});
+
+/** Holds `sendMessage` open until `release()`, counting the calls that reached the transport. */
+function gatedSend(transport: FakeTransport) {
+  const send = transport.sendMessage.bind(transport);
+  let open: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => void (open = resolve));
+  const state = { calls: 0, release: () => open() };
+  transport.sendMessage = async (input) => {
+    state.calls += 1;
+    await gate;
+    return send(input);
+  };
+  return state;
+}
+
+const settle = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe("requestApproval concurrency", () => {
+  it("sends one prompt for three concurrent identical requests and resolves all of them", async () => {
+    const { db, transport, tg } = harness();
+    const gate = gatedSend(transport);
+    const all = Promise.all([1, 2, 3].map(() => tg.channel.requestApproval(requestFor("ap-1"))));
+    await settle();
+    // Only the lock holder reached Telegram; the others wait on the approval lock.
+    expect(gate.calls).toBe(1);
+    gate.release();
+    await all;
+    expect(transport.sent).toHaveLength(1);
+    expect(db.deliveries.size).toBe(1);
+    expect(db.deliveries.get("ap-1")?.message_id).toBe(transport.sent[0]?.messageId);
+    expect(transport.edits).toHaveLength(0);
+    expect(db.inUse).toBe(0);
+    expect(db.locksHeld).toBe(0);
+  });
+
+  it("does not deadlock a small pool: the lock holder uses only its own connection", async () => {
+    const { db, transport, tg } = harness();
+    db.maxClients = 2;
+    const gate = gatedSend(transport);
+    const all = Promise.all([1, 2, 3, 4].map(() => tg.channel.requestApproval(requestFor("ap-1"))));
+    await settle();
+    gate.release();
+    await all;
+    expect(transport.sent).toHaveLength(1);
+    expect(db.deliveries.size).toBe(1);
+    expect(db.peakInUse).toBeLessThanOrEqual(2);
+    expect(db.inUse).toBe(0);
+    expect(db.locksHeld).toBe(0);
+  });
+
+  it("locks per approval: different approvals are not serialized", async () => {
+    const { db, transport, tg } = harness();
+    db.addIntent("ap-2", OWNER.user, "draft-2");
+    const gate = gatedSend(transport);
+    const all = Promise.all([
+      tg.channel.requestApproval(requestFor("ap-1")),
+      tg.channel.requestApproval({ ...requestFor("ap-2"), draftId: "draft-2" }),
+    ]);
+    await settle();
+    expect(gate.calls).toBe(2);
+    gate.release();
+    await all;
+    expect(db.deliveries.size).toBe(2);
+  });
+
+  it("rechecks the intent under the lock before it calls Telegram", async () => {
+    const { db, transport, tg } = harness();
+    const gate = gatedSend(transport);
+    const first = tg.channel.requestApproval(requestFor("ap-1"));
+    await settle();
+    const second = tg.channel.requestApproval(requestFor("ap-1")).catch((e: unknown) => e);
+    await settle();
+    // The approval is decided while the second request waits for the lock.
+    db.intents.get("ap-1")!.status = "rejected";
+    gate.release();
+    await first;
+    expect(await second).toMatchObject({ code: "not_pending" });
+    expect(gate.calls).toBe(1);
+    expect(transport.sent).toHaveLength(1);
+  });
+
+  it("rechecks the delivery under the lock: a waiter that finds one sends nothing", async () => {
+    const { db, transport, tg } = harness();
+    const gate = gatedSend(transport);
+    const first = tg.channel.requestApproval(requestFor("ap-1"));
+    await settle();
+    const waiter = tg.channel.requestApproval(requestFor("ap-1"));
+    await settle();
+    gate.release();
+    await Promise.all([first, waiter]);
+    expect(gate.calls).toBe(1);
+    expect(db.statements.filter((s) => s.startsWith("SELECT 1 FROM telegram_deliveries")).length).toBe(2);
+  });
+
+  it("releases the lock when the holder fails, so the queued request can send", async () => {
+    const { db, transport, tg } = harness();
+    const send = transport.sendMessage.bind(transport);
+    let calls = 0;
+    transport.sendMessage = async (input) => {
+      calls += 1;
+      if (calls === 1) throw new Error("synthetic telegram failure");
+      return send(input);
+    };
+    const [first, second] = await Promise.all([
+      tg.channel.requestApproval(requestFor("ap-1")).catch((e: unknown) => e),
+      tg.channel.requestApproval(requestFor("ap-1")).catch((e: unknown) => e),
+    ]);
+    expect(first).toMatchObject({ code: "transport_failed" });
+    expect(second).toBeUndefined();
+    expect(transport.sent).toHaveLength(1);
+    expect(db.deliveries.size).toBe(1);
+    expect(db.locksHeld).toBe(0);
+    expect(db.inUse).toBe(0);
+  });
+
+  it("makes at most one bounded Telegram call per holder, and a hung call frees the lock", async () => {
+    const { db, transport, tg } = harness({ transportTimeoutMs: 20 });
+    let hung = 0;
+    transport.sendMessage = () => {
+      hung += 1;
+      return new Promise(() => undefined);
+    };
+    const results = await Promise.all([1, 2].map(() => tg.channel.requestApproval(requestFor("ap-1")).catch((e: unknown) => e)));
+    expect(results).toMatchObject([{ code: "transport_failed" }, { code: "transport_failed" }]);
+    expect(hung).toBe(2);
+    expect(db.locksHeld).toBe(0);
+    expect(db.inUse).toBe(0);
+  });
+
+  it("answers a lock timeout with the fixed timeout error and never calls Telegram", async () => {
+    const { db, transport, tg } = harness();
+    db.failOn(/^SELECT pg_advisory_xact_lock/, "55P03");
+    const error = await tg.channel.requestApproval(requestFor("ap-1")).catch((e: Error) => e);
+    expect(error).toMatchObject({ code: "timeout", message: "The Telegram operation timed out." });
+    expect(transport.sent).toHaveLength(0);
+    expect(db.inUse).toBe(0);
+  });
+
+  it("bounds the wait for a pooled connection and returns a late connection to the pool", async () => {
+    const { db, transport, tg } = harness({ transportTimeoutMs: 20 });
+    db.maxClients = 1;
+    const pool = db.pool();
+    const held = await pool.connect();
+    const error = await tg.channel.requestApproval(requestFor("ap-1")).catch((e: Error) => e);
+    expect(error).toMatchObject({ code: "timeout" });
+    held.release();
+    await settle();
+    // The abandoned connect resolved after the timeout and was released again, not leaked.
+    expect(db.inUse).toBe(0);
+    expect(transport.sent).toHaveLength(0);
+  });
+
+  it("rolls back and destroys a connection that cannot be rolled back", async () => {
+    const { db, transport, tg } = harness();
+    transport.failSend = true;
+    db.failOn(/^ROLLBACK$/);
+    await expect(tg.channel.requestApproval(requestFor("ap-1"))).rejects.toMatchObject({ code: "transport_failed" });
+    expect(db.destroyed).toBe(1);
+    expect(db.inUse).toBe(0);
+  });
+
+  it("neutralizes the message and rolls back when the commit fails", async () => {
+    const { db, transport, tg } = harness();
+    db.failOn(/^COMMIT$/);
+    await expect(tg.channel.requestApproval(requestFor("ap-1"))).rejects.toMatchObject({ code: "delivery_not_recorded" });
+    expect(transport.edits[0]?.text).toMatch(/no longer active/);
+    expect(db.deliveries.size).toBe(0);
+    expect(db.locksHeld).toBe(0);
+    expect(db.inUse).toBe(0);
+  });
+
+  it("returns the connection after an invalid or unbound request", async () => {
+    const { db, tg } = harness();
+    await expect(tg.channel.requestApproval(requestFor("ap-missing"))).rejects.toMatchObject({ code: "not_pending" });
+    db.users.get(OWNER.user)!.telegram_user_id = null;
+    await expect(tg.channel.requestApproval(requestFor("ap-1"))).rejects.toMatchObject({ code: "not_bound" });
+    expect(db.inUse).toBe(0);
+    expect(db.locksHeld).toBe(0);
   });
 });
 

@@ -129,6 +129,29 @@ describe("composed through the factory", () => {
     expect(OWNER.tg).toBe(h.sink.calls[0]?.telegramUserId);
   });
 
+  it("keeps the in-flight slot while a slow decision is still running past the handling deadline", async () => {
+    const h = harness({ handlingTimeoutMs: 20, maxInFlight: 1 });
+    await h.tg.channel.requestApproval(requestFor("ap-1"));
+    let release: () => void = () => undefined;
+    h.sink.onDecision = () => new Promise<void>((resolve) => void (release = resolve));
+    const first = fakeResponse();
+    const firstDone = h.tg.webhook(fakeRequest({ headers: withSecret, body: JSON.stringify(callbackUpdate({ data: "a:ap-1" })) }), first);
+    await new Promise((r) => setTimeout(r, 80));
+    // The callback was answered once, but the slow sink is still running, so the slot is still taken.
+    expect(h.transport.answers.map((a) => a.text)).toEqual(["Still processing. Check the message in a moment."]);
+    expect(first.status).toBe(0);
+    const shed = fakeResponse();
+    await h.tg.webhook(fakeRequest({ headers: withSecret, body: JSON.stringify(callbackUpdate({ data: "r:ap-1" })) }), shed);
+    expect(shed.status).toBe(503);
+    release();
+    await firstDone;
+    expect(first.status).toBe(200);
+    expect(h.transport.answers).toHaveLength(1);
+    const next = fakeResponse();
+    await h.tg.webhook(fakeRequest({ headers: withSecret, body: "{}" }), next);
+    expect(next.status).toBe(200);
+  });
+
   it("does nothing for an unauthenticated forged callback", async () => {
     const h = harness();
     await h.tg.channel.requestApproval(requestFor("ap-1"));

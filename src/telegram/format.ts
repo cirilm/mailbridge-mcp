@@ -103,10 +103,6 @@ export function finalText(outcome: FinalOutcome, approvalId: string): string {
   }
 }
 
-export function decidedText(approvalId: string): string {
-  return `Approval received. Waiting for the send result.\nRef: ${shortRef(approvalId)}`;
-}
-
 export function staleText(): string {
   return "This approval request is no longer active.";
 }

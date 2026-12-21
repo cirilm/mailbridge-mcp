@@ -109,12 +109,18 @@ describe("consume", () => {
     expect(db.users.get("taken")?.telegram_user_id).toBe("3003");
   });
 
-  it("answers invalid, and keeps the code, when a concurrent bind trips the unique constraint", async () => {
+  it("spends the code of the loser of a concurrent bind: the unique violation undoes only the bind", async () => {
     const { db, binding } = setup();
     const { code } = await binding.issueCode("u");
     db.failOn(/^UPDATE users SET telegram_user_id/, "23505");
     expect(await binding.consume(code, private3003)).toBe("invalid");
-    expect(db.codes.size).toBe(1);
+    expect(db.codes.size).toBe(0);
+    expect(db.users.get("u")?.telegram_user_id).toBeNull();
+    expect(db.statements).toContain("SAVEPOINT bind");
+    expect(db.statements).toContain("ROLLBACK TO SAVEPOINT bind");
+    // The spent code cannot be replayed, by the same Telegram account or any other.
+    expect(await binding.consume(code, private3003)).toBe("invalid");
+    expect(await binding.consume(code, { userId: "4004", chatId: "4004", chatType: "private" })).toBe("invalid");
     expect(db.users.get("u")?.telegram_user_id).toBeNull();
   });
 
