@@ -12,7 +12,7 @@ export interface ToolContext {
   getAccount(accountId: string): Promise<Account | null>;
   /** Decrypts stored credentials and returns a fresh access token (refreshing under a lock if needed). */
   credentialsFor(account: Account): Promise<AdapterCredentials>;
-  audit(entry: { accountId?: string; tool: string; result: string; recipients?: string[] }): Promise<void>;
+  audit(entry: { accountId?: string; tool: string; result: string }): Promise<void>;
 }
 
 /** Injectable collaborators. Production uses the defaults; tests pass mocked adapters. */

@@ -166,14 +166,11 @@ export class Store {
     accountId?: string;
     tool: string;
     result: string;
-    recipients?: string[];
-    subjectHash?: string;
-    attachmentHashes?: string[];
   }): Promise<void> {
     await this.pool.query(
-      `INSERT INTO audit_log(user_id, account_id, tool, result, recipients, subject_hash, attachment_hashes)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [entry.userId, entry.accountId ?? null, entry.tool, entry.result, entry.recipients ?? null, entry.subjectHash ?? null, entry.attachmentHashes ?? null],
+      `INSERT INTO audit_log(user_id, account_id, tool, result)
+       VALUES ($1, $2, $3, $4)`,
+      [entry.userId, entry.accountId ?? null, entry.tool, entry.result],
     );
   }
 }

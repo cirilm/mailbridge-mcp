@@ -61,7 +61,7 @@ const item = {
   toRecipients: [recipient("to@example.test")], ccRecipients: [recipient("cc@example.test")],
   bccRecipients: [recipient("bcc@example.test")], body: { contentType: "html", content: "<b>content</b>" },
   hasAttachments: true, attachments: [{ "@odata.type": "#microsoft.graph.fileAttachment", id: "f",
-    name: "file.txt", isInline: false, size: 3, contentType: "text/plain", contentBytes: "YWJj" }],
+    name: "file.txt", isInline: false, size: 90, contentType: "text/plain", contentBytes: "YWJj" }],
 };
 
 describe("Graph submissions", () => {
@@ -101,4 +101,28 @@ describe("Graph submissions", () => {
     const a = new M365Adapter({ fetchImpl: async () => Response.json({ ...item, ...diff }) });
     await expect(a.getDraft(graph, token, "d")).rejects.toThrow();
   });
+});
+
+it("forwards the same Gmail mailbox's plain body and escapes it in HTML", async () => {
+  let raw = "";
+  const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith("/drafts")) {
+      raw = JSON.parse(String(init.body)).message.raw;
+      return Response.json({ id: "d" });
+    }
+    if (url.endsWith("/messages/m?format=full")) return Response.json({
+      id: "m", internalDate: "1767225600000", payload: {
+        mimeType: "text/plain", headers: [{ name: "From", value: "original@example.test" }],
+        body: { data: Buffer.from("<source>").toString("base64url"), size: 8 },
+      },
+    });
+    return Response.json({ id: "d", message: { raw } });
+  });
+  const a = new GmailAdapter({ fetchImpl });
+  await expect(a.createDraft(gmail, token, { ...input, forwardMessageId: "foreign:m" })).rejects.toThrow();
+  expect(fetchImpl).not.toHaveBeenCalled();
+  await a.createDraft(gmail, token, { ...input, forwardMessageId: "a:m" });
+  const draft = await a.getDraft(gmail, token, "d");
+  expect(draft.bodyText).toContain("<source>");
+  expect(draft.bodyHtml).toContain("&lt;source&gt;");
 });

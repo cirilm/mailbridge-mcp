@@ -61,7 +61,9 @@ export async function readGraphDraft(a: Account, token: string, id: string, opts
       bodyHtml: item.body.contentType === "html" ? item.body.content : undefined,
       attachments: item.attachments.map((file) => {
         const bytes = decodeBase64Bounded(file.contentBytes, "base64", MAX_ATTACHMENT_BYTES);
-        valid(bytes.length === file.size);
+        // Graph reports storage overhead on some file attachments. Bind the
+        // actual decoded length and bytes, as the read adapter does.
+        valid(bytes.length <= file.size);
         return { attachmentId: file.id, filename: file.name, sizeBytes: bytes.length, mimeType: file.contentType,
           isInline: file.isInline, sha256: digest(bytes) };
       }),

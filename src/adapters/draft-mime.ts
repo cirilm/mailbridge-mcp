@@ -7,7 +7,7 @@ import type { Account, Address, DraftInput, DraftSnapshot } from "./types.js";
 export function parentId(a: Account, input: DraftInput): string | undefined {
   const ref = input.replyToMessageId ?? input.forwardMessageId;
   if (ref === undefined) return;
-  valid(!(input.replyToMessageId && input.forwardMessageId));
+  valid(input.replyToMessageId === undefined || input.forwardMessageId === undefined);
   valid(ref.startsWith(a.accountId + ":") && ref.length <= 2048);
   return ref.slice(a.accountId.length + 1);
 }
@@ -27,11 +27,12 @@ export async function compose(a: Account, input: DraftInput, inReplyTo?: string)
 // Accept only a narrow, unambiguous mailbox list grammar. Permissive MIME
 // parsers silently drop invalid recipients, groups and duplicate fields.
 export function mailboxes(value: string): Address[] {
+  header(value, 8192);
   const list: Address[] = [];
   const item = / *(?:(?:"([^"\\]*)"|([^",;:<>@()\\]+?))? *<([^<> ]+)>|([^ ,<>]+)) *(?:,|$)/y;
   while (item.lastIndex < value.length) {
     const m = item.exec(value);
-    valid(m && !(item.lastIndex === value.length && m[0].endsWith(",")));
+    valid(list.length < 50 && m && !(item.lastIndex === value.length && m[0].endsWith(",")));
     const email = m[3] ?? m[4]!;
     const name = (m[1] ?? m[2])?.trim();
     const entry = name ? { email, name } : { email };

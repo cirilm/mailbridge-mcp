@@ -145,7 +145,7 @@ export class WriteStore {
   /** Lock owner first, then the exact delivery. No provider calls inside transactions. */
   async decide(input: Decision): Promise<Intent | undefined> {
     const { approvalId, telegramUserId, chatId, messageId, decision } = input;
-    if (!/^[a-f0-9]{64}$/.test(approvalId) || typeof telegramUserId !== "string" || telegramUserId !== chatId ||
+    if (typeof approvalId !== "string" || !/^[a-f0-9]{64}$/.test(approvalId) || typeof telegramUserId !== "string" || telegramUserId !== chatId ||
         typeof messageId !== "string" || ![chatId, messageId].every((v) => /^[1-9]\d{0,19}$/.test(v)) ||
         (decision !== "approve" && decision !== "reject")) return;
     return this.transaction(async (c) => {
