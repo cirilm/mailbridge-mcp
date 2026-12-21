@@ -1,3 +1,4 @@
+import { createGmailDraft, readGmailDraft, sendGmailDraft } from "./gmail-draft.js";
 import { createHash } from "node:crypto";
 import { AdapterError, toAdapterError } from "./errors.js";
 import { attachmentJsonLimit, decodeBase64Bounded, resolveMaxBytes } from "../attachments/limits.js";
@@ -69,14 +70,9 @@ export interface GmailAdapterOptions {
 
 /**
  * Gmail adapter over the Gmail REST API with a caller-supplied access token (`fetch` only, no SDK).
- * Scopes: onboarding (src/oauth) requests only `gmail.readonly` (plus `openid` for the identity lookup). That is all the
- * read path needs. Drafts and sending (P1) will need `gmail.modify` / `gmail.send`, which means a new consent for every
- * connected mailbox. Every Gmail scope that reads mail is restricted: public use needs Google verification.
- * Tokens: the adapter only receives an access token; refresh happens in `CredentialService` (src/oauth/refresh.ts).
+ * Writes require separate own-mailbox OAuth consent.
  * Drafts are built as RFC 822 MIME (nodemailer's MailComposer) and sent base64url-encoded.
- * Message size limit: 25 MB including attachments.
  *
- * Implemented: search, getMessage, getAttachment. All are read-only and accept an AbortSignal. Everything else is still a stub.
  */
 export class GmailAdapter implements MailAdapter {
   readonly provider = "gmail" as const;
@@ -243,17 +239,19 @@ export class GmailAdapter implements MailAdapter {
       throw toAdapterError(err);
     }
   }
-  // TODO(P1): users.drafts.create with raw MIME; keep threadId for replies
-  async createDraft(_a: Account, _c: AdapterCredentials, _i: DraftInput): Promise<Draft> {
-    throw new NotImplementedError(this.provider, "createDraft");
+  async createDraft(a: Account, c: AdapterCredentials, input: DraftInput): Promise<Draft> {
+    const signal = AbortSignal.timeout(30_000);
+    return createGmailDraft(a, this.authorize(a, c), input, { fetchImpl: this.fetchImpl, signal }, (id) => this.getMessage(a, c, id, signal));
   }
-  async getDraft(_a: Account, _c: AdapterCredentials, _id: string, _signal?: AbortSignal): Promise<DraftSnapshot> {
-    throw new NotImplementedError(this.provider, "getDraft");
+
+  async getDraft(a: Account, c: AdapterCredentials, id: string, signal?: AbortSignal): Promise<DraftSnapshot> {
+    return readGmailDraft(a, this.authorize(a, c), id, { fetchImpl: this.fetchImpl, signal });
   }
-  // TODO(P1): submit the approved raw MIME bytes only
-  async sendDraft(_a: Account, _c: AdapterCredentials, _approved: DraftSnapshot, _signal?: AbortSignal): Promise<SendResult> {
-    throw new NotImplementedError(this.provider, "sendDraft");
+
+  async sendDraft(a: Account, c: AdapterCredentials, approved: DraftSnapshot, signal?: AbortSignal): Promise<SendResult> {
+    return sendGmailDraft(a, this.authorize(a, c), approved, { fetchImpl: this.fetchImpl, signal });
   }
+
   async health(_a: Account, _c: AdapterCredentials): Promise<"ok" | "reauth_required" | "error"> {
     throw new NotImplementedError(this.provider, "health");
   }

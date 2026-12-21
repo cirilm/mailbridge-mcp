@@ -1,3 +1,4 @@
+import { createGraphDraft, readGraphDraft, sendGraphDraft } from "./m365-draft.js";
 import { AdapterError, toAdapterError } from "./errors.js";
 import { attachmentJsonLimit, resolveMaxBytes } from "../attachments/limits.js";
 import { buildAttachmentUrl, buildMessageUrl, buildSearchRequest, nextCursorFor, type PageFilter } from "./m365-query.js";
@@ -21,10 +22,7 @@ import {
 
 /**
  * Microsoft 365 adapter (Microsoft Graph).
- * Scopes: onboarding (src/oauth) requests only the delegated scopes `Mail.Read`, `User.Read` and `offline_access`, for the
- * connecting user's own mailbox. That is all the read path needs. Shared mailboxes would additionally need
- * `Mail.Read.Shared`, which onboarding does not request, so a shared mailbox is only readable with an access token
- * provisioned beforehand. Drafts and sending (P1) will need `Mail.ReadWrite` / `Mail.Send`: a new consent.
+ * Writes require separate own-mailbox OAuth consent.
  * Tokens: the adapter only receives an access token; refresh happens in `CredentialService` (src/oauth/refresh.ts).
  * Shared mailboxes are addressed as /users/{address}/... instead of /me/...
  * Attachments > 3 MB must use createUploadSession.
@@ -102,17 +100,19 @@ export class M365Adapter implements MailAdapter {
       throw toAdapterError(err);
     }
   }
-  // TODO(P1): POST {base}/messages (draft), createReply/createForward; large files via upload session
-  async createDraft(_a: Account, _c: AdapterCredentials, _i: DraftInput): Promise<Draft> {
-    throw new NotImplementedError(this.provider, "createDraft");
+  async createDraft(a: Account, c: AdapterCredentials, input: DraftInput): Promise<Draft> {
+    const signal = AbortSignal.timeout(30_000);
+    return createGraphDraft(a, c.accessToken ?? "", input, { fetchImpl: this.fetchImpl, signal });
   }
-  async getDraft(_a: Account, _c: AdapterCredentials, _id: string, _signal?: AbortSignal): Promise<DraftSnapshot> {
-    throw new NotImplementedError(this.provider, "getDraft");
+
+  async getDraft(a: Account, c: AdapterCredentials, id: string, signal?: AbortSignal): Promise<DraftSnapshot> {
+    return readGraphDraft(a, c.accessToken ?? "", id, { fetchImpl: this.fetchImpl, signal });
   }
-  // TODO(P1): require an approved Graph snapshot and changeKey
-  async sendDraft(_a: Account, _c: AdapterCredentials, _approved: DraftSnapshot, _signal?: AbortSignal): Promise<SendResult> {
-    throw new NotImplementedError(this.provider, "sendDraft");
+
+  async sendDraft(a: Account, c: AdapterCredentials, approved: DraftSnapshot, signal?: AbortSignal): Promise<SendResult> {
+    return sendGraphDraft(a, c.accessToken ?? "", approved, { fetchImpl: this.fetchImpl, signal });
   }
+
   async health(_a: Account, _c: AdapterCredentials): Promise<"ok" | "reauth_required" | "error"> {
     throw new NotImplementedError(this.provider, "health");
   }

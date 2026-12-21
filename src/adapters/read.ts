@@ -182,6 +182,18 @@ async function discard(res: Response): Promise<void> {
  * - Every failure is an AdapterError. Error bodies are never read, nothing is logged.
  */
 export async function getJson(url: string, accessToken: string, options: GetJsonOptions = {}): Promise<unknown> {
+  return requestJson(url, accessToken, options);
+}
+
+/** Fixed provider endpoints only. Submission is never retried. */
+export interface ProviderPost {
+  body?: string;
+  mime?: boolean;
+  submission?: "gmail" | "m365";
+}
+
+export async function requestJson(url: string, accessToken: string, options: GetJsonOptions, post?: ProviderPost): Promise<unknown> {
+  let uncertain = false;
   const { fetchImpl = fetch, deadlineMs = REQUEST_DEADLINE_MS, maxBytes = MAX_PROVIDER_JSON_BYTES, signal } = options;
   try {
     if (signal?.aborted) throw new AdapterError("provider_error");
@@ -205,9 +217,14 @@ export async function getJson(url: string, accessToken: string, options: GetJson
     signal?.addEventListener("abort", halt, { once: true });
 
     const request = (async (): Promise<unknown> => {
+      uncertain = !!post?.submission;
       const res = await fetchImpl(target.href, {
-        method: "GET",
-        headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}` },
+        method: post ? "POST" : "GET",
+        headers: {
+          Accept: "application/json", Authorization: `Bearer ${accessToken}`,
+          ...(post?.body === undefined ? {} : { "Content-Type": post.mime ? "text/plain" : "application/json" }),
+        },
+        ...(post?.body === undefined ? {} : { body: post.body }),
         redirect: "manual",
         cache: "no-store",
         signal: controller.signal,
@@ -217,8 +234,14 @@ export async function getJson(url: string, accessToken: string, options: GetJson
         throw new AdapterError("provider_error");
       }
       if (!res.ok) {
+        if ([400, 401, 403, 404, 409, 412, 413, 422, 429].includes(res.status)) uncertain = false;
         await discard(res);
         throw errorFromStatus(res.status);
+      }
+      if (post?.submission === "m365") {
+        void discard(res);
+        if (res.status !== 202) throw new AdapterError("send_unknown");
+        return {};
       }
       if (Number(res.headers.get("content-length")) > maxBytes) {
         await discard(res);
@@ -250,6 +273,7 @@ export async function getJson(url: string, accessToken: string, options: GetJson
       signal?.removeEventListener("abort", halt);
     }
   } catch (err) {
+    if (uncertain) throw new AdapterError("send_unknown");
     throw toAdapterError(err);
   }
 }

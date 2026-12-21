@@ -8,6 +8,7 @@ import { NotImplementedError } from "./types.js";
  * returned to MCP clients and written to logs unchanged.
  */
 export type AdapterErrorCode =
+  | "policy_blocked"
   | "insufficient_scope"
   | "draft_changed"
   | "invalid_draft"
@@ -21,6 +22,7 @@ export type AdapterErrorCode =
   | "unsupported_content";
 
 const SAFE_MESSAGES: Readonly<Record<AdapterErrorCode, string>> = {
+  policy_blocked: "The mailbox policy does not allow this action.",
   insufficient_scope: "Reconnect the account with the required mail permissions.",
   draft_changed: "The draft changed after review. Request a new approval.",
   invalid_draft: "The draft cannot be verified for sending.",

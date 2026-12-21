@@ -118,6 +118,11 @@ export interface Draft {
 /** Internal only. Derive every field from the same complete provider read. Never log or persist. */
 export type DraftSnapshot = Readonly<Draft & {
   from: Address;
+  sender?: Address;
+  headers?: readonly { name: string; value: string }[];
+  replyTo?: readonly Address[];
+  conversationId?: string;
+  internetMessageId?: string;
   to: readonly Address[];
   cc: readonly Address[];
   bcc: readonly Address[];

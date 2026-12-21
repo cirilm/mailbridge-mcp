@@ -872,9 +872,9 @@ describe("credentials and errors", () => {
     for (const spy of spies) expect(spy).not.toHaveBeenCalled();
   });
 
-  it("leaves write operations unimplemented", async () => {
+  it("refuses write operations without verified grants", async () => {
     const a = new M365Adapter();
-    await expect(a.createDraft(own, creds, { to: [], subject: "x" })).rejects.toMatchObject({ name: "NotImplementedError" });
-    await expect(a.sendDraft(own, creds, "d")).rejects.toMatchObject({ name: "NotImplementedError" });
+    await expect(a.createDraft(own, creds, { to: [], subject: "x" })).rejects.toMatchObject({ code: "insufficient_scope" });
+    await expect(a.sendDraft(own, creds, "d")).rejects.toMatchObject({ code: "insufficient_scope" });
   });
 });
