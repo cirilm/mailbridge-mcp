@@ -98,7 +98,7 @@ export class ImapAdapter implements MailAdapter {
         const stored = await readSource(client, local, decode(scope, id));
         valid(hasFlag(stored.flags, "\\Draft") && stored.source.equals(source));
         return verifyCreated(a, input, await snapshot(a, id, stored.source));
-      });
+      }, RAW_LIMIT, ref ? 2 : 1);
     });
   }
 

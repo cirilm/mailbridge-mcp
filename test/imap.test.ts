@@ -1,3 +1,4 @@
+import { connect as tlsConnect } from "node:tls";
 import type { Socket } from "node:net";
 import { Duplex } from "node:stream";
 import { EventEmitter } from "node:events";
@@ -7,6 +8,8 @@ import SMTPConnection, { type SMTPConnectionOptions } from "nodemailer/lib/smtp-
 import { ImapAdapter, type ImapOptions } from "../src/adapters/imap.js";
 import type { Account, DraftInput, DraftSnapshot } from "../src/adapters/types.js";
 import { snapshotHash } from "../src/policy/draft.js";
+
+vi.mock("node:tls", async importOriginal => ({ ...await importOriginal<typeof import("node:tls")>(), connect: vi.fn() }));
 
 const a: Account = {
   userId: "user", accountId: "account", label: "Mailbox", address: "self@example.test", provider: "imap",
@@ -137,9 +140,36 @@ describe("IMAP transport", () => {
     const pending = Promise.allSettled(Array.from({ length: 4 }, () =>
       h.adapter.search(a, c, { limit: 1 }, controller.signal)));
     await expect(fake().adapter.search(a, c, { limit: 1 })).rejects.toMatchObject({ code: "rate_limited" });
+    expect(await fake().adapter.health({ ...a, userId: "other" }, c)).toBe("ok");
+    expect(await fake().adapter.health({ ...a, accountId: "other" }, c)).toBe("ok");
     controller.abort();
     await pending;
     expect(await fake().adapter.health(a, c)).toBe("ok");
+  });
+
+  it("bounds the host across accounts and returns both slots after failure and cancellation", async () => {
+    const h = fake();
+    h.connect.mockImplementation(() => new Promise(() => {}));
+    const controllers = Array.from({ length: 31 }, () => new AbortController());
+    const held = controllers.map((controller, i) => h.adapter.search(
+      { ...a, userId: String(Math.floor(i / 4)) }, c, { limit: 1 }, controller.signal));
+    const last = { ...a, userId: "7" };
+    const failing = fake();
+    failing.connect.mockRejectedValueOnce(new Error());
+    await expect(failing.adapter.search(last, c, { limit: 1 })).rejects.toMatchObject({ code: "provider_error" });
+    const final = new AbortController();
+    const pending = h.adapter.search(last, c, { limit: 1 }, final.signal);
+    try {
+      await expect(fake().adapter.search(a, c, { limit: 1 })).rejects.toMatchObject({ code: "rate_limited" });
+      expect(h.resolve).toHaveBeenCalledTimes(32);
+      final.abort();
+      await expect(pending).rejects.toMatchObject({ code: "provider_error" });
+      expect(await fake().adapter.health(last, c)).toBe("ok");
+    } finally {
+      final.abort();
+      controllers.forEach(controller => controller.abort());
+      await Promise.allSettled([...held, pending]);
+    }
   });
 });
 
@@ -243,6 +273,44 @@ describe("IMAP draft approval and submission", () => {
     expect(h.state.draft.toString()).toContain("In-Reply-To: <parent@example.test>");
     const f = await h.adapter.createDraft(a, c, { ...input, forwardMessageId: parent });
     expect((await h.adapter.getDraft(a, c, f.draftId)).bodyText).toContain("Forwarded message");
+  });
+
+  it("budgets two full reads plus protocol bytes for replies without raising literal limits", async () => {
+    const h = fake();
+    const parent = a.accountId + ":" + await h.id();
+    const limit = 4 * 1024 * 1024;
+    const wire = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+    const connect = vi.mocked(tlsConnect);
+    connect.mockReturnValueOnce(wire as unknown as ReturnType<typeof tlsConnect>);
+    h.connect.mockImplementationOnce(async () => {
+      const options = h.imap.mock.calls.at(-1)![0];
+      options.transport!.connect({ host: c.host, port: 993, secure: true }, () => {});
+      const ready = connect.mock.calls.at(-1)![1] as unknown as () => void;
+      ready();
+      const chunk = Buffer.alloc(limit);
+      wire.emit("data", chunk);
+      wire.emit("data", Buffer.from("* OK appended\r\n"));
+      wire.emit("data", chunk);
+      expect(wire.destroy).not.toHaveBeenCalled();
+      wire.emit("data", chunk);
+    });
+    await h.adapter.createDraft(a, c, { ...input, replyToMessageId: parent });
+    expect(h.imap.mock.calls.at(-1)![0].maxLiteralSize).toBe(limit + 1);
+    expect(connect.mock.calls.at(-1)![0]).toMatchObject({
+      host: "93.184.216.34", port: 993, servername: c.host, rejectUnauthorized: true,
+    });
+    expect(wire.destroy).toHaveBeenCalledWith(expect.objectContaining({ code: "too_large" }));
+  });
+
+  it("rejects a same-length MIME rewrite after APPEND without retrying", async () => {
+    const h = fake();
+    h.append.mockImplementationOnce(async (destination, data) => {
+      h.state.draft = Buffer.from(data);
+      h.state.draft[0] = data[0]! ^ 1;
+      return { destination, uidValidity: h.state.validity, uid: h.state.uid };
+    });
+    await expect(h.adapter.createDraft(a, c, input)).rejects.toMatchObject({ code: "invalid_draft" });
+    expect(h.append).toHaveBeenCalledOnce();
   });
 
   it("requires UIDPLUS and server confirmation of the stored draft", async () => {

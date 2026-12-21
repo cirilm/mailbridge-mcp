@@ -9,7 +9,9 @@ import type { Account, AdapterCredentials } from "./types.js";
 
 export const RAW_LIMIT = 4 * 1024 * 1024;
 const HEADROOM = 128 * 1024;
-const active = new Map<string, number>();
+const ACCOUNT_LIMIT = 4;
+const HOST_LIMIT = 32;
+const active = new Map<string, { total: number; accounts: Map<string, number> }>();
 const blocked = new BlockList();
 for (const range of [
   "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -73,7 +75,7 @@ export function authorize(options: ImapOptions, a: Account, c: AdapterCredential
   }
   if (write === "send" && (!p.smtpHost || c.smtpHost !== p.smtpHost)) throw new AdapterError("insufficient_scope");
   return {
-    ...p, host: hostname(p.host), smtpHost: p.smtpHost && hostname(p.smtpHost),
+    ...p, accountKey: JSON.stringify([a.userId, a.accountId]), host: hostname(p.host), smtpHost: p.smtpHost && hostname(p.smtpHost),
     auth: { user: c.username, pass: c.imapPassword },
   };
 }
@@ -101,12 +103,15 @@ async function resolveAll(host: string) {
 }
 
 /** One operation owns its connection. Closing it cannot interrupt a different account. */
-async function session<T>(options: ImapOptions, host: string, signal: AbortSignal,
+async function session<T>(options: ImapOptions, host: string, accountKey: string, signal: AbortSignal,
   work: (ip: string, local: AbortSignal, own: (client: ImapClient | SmtpClient) => void) => Promise<T>) {
   check(signal);
-  const count = active.get(host) ?? 0;
-  if (count >= 4) throw new AdapterError("rate_limited");
-  active.set(host, count + 1);
+  const pool = active.get(host) ?? { total: 0, accounts: new Map<string, number>() };
+  const count = pool.accounts.get(accountKey) ?? 0;
+  if (count >= ACCOUNT_LIMIT || pool.total >= HOST_LIMIT) throw new AdapterError("rate_limited");
+  pool.accounts.set(accountKey, count + 1);
+  pool.total++;
+  active.set(host, pool);
   let client: ImapClient | SmtpClient | undefined;
   const stopped = new AbortController();
   let fail!: (e: AdapterError) => void;
@@ -128,9 +133,10 @@ async function session<T>(options: ImapOptions, host: string, signal: AbortSigna
   } finally {
     stopped.abort();
     signal.removeEventListener("abort", abort);
-    const remaining = active.get(host)! - 1;
-    if (remaining) active.set(host, remaining);
-    else active.delete(host);
+    const remaining = pool.accounts.get(accountKey)! - 1;
+    if (remaining) pool.accounts.set(accountKey, remaining);
+    else pool.accounts.delete(accountKey);
+    if (--pool.total === 0) active.delete(host);
     try { client?.close(); } catch { /* Cleanup cannot change a submission outcome. */ }
   }
 }
@@ -144,8 +150,10 @@ function settings(host: string, ip: string, port: number) {
 }
 
 export function imap<T>(options: ImapOptions, c: Connection, signal: AbortSignal,
-  work: (client: ImapClient, signal: AbortSignal) => Promise<T>, maxBytes = RAW_LIMIT) {
-  return session(options, c.host, signal, async (ip, signal, own) => {
+  work: (client: ImapClient, signal: AbortSignal) => Promise<T>, maxBytes = RAW_LIMIT, reads: 1 | 2 = 1) {
+  // A reply or forward reads both parent and stored draft. Keep each literal independently bounded.
+  const sessionLimit = reads * maxBytes + RAW_LIMIT;
+  return session(options, c.host, c.accountKey, signal, async (ip, signal, own) => {
     const config = settings(c.host, ip, 993);
     const client = (options.imap ?? ((o) => new ImapFlow(o)))({
       ...config, auth: c.auth, disableCompression: true, disableAutoIdle: true, disableBinary: true,
@@ -160,7 +168,7 @@ export function imap<T>(options: ImapOptions, c: Connection, signal: AbortSignal
             let received = 0;
             socket.prependListener("data", (chunk: Buffer) => {
               received += chunk.length;
-              if (received > maxBytes + RAW_LIMIT) socket.destroy(new AdapterError("too_large"));
+              if (received > sessionLimit) socket.destroy(new AdapterError("too_large"));
             });
           });
           return socket;
@@ -179,7 +187,7 @@ export async function submit(options: ImapOptions, c: Connection, signal: AbortS
   let started = false;
   try {
     const host = c.smtpHost!;
-    await session(options, host, signal, async (ip, signal, own) => {
+    await session(options, host, c.accountKey, signal, async (ip, signal, own) => {
       const client = (options.smtp ?? ((o) => new SMTPConnection(o)))({
         ...settings(host, ip, 465), socketCloseTimeout: 0, maxResponseSize: HEADROOM, name: "mailbridge.invalid",
       });
