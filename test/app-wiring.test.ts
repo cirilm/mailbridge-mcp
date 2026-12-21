@@ -837,3 +837,79 @@ it("wires mailbox restrictions independently from sign-in, while preserving read
   const { call } = await run.mcp();
   expect((await call("list_accounts")).data).toHaveLength(2);
 });
+
+it.each([
+  ["public", "true"], ["public", "false"], ["private", "true"], ["private", "false"],
+] as const)("applies MCP upload and GET limits in %s mode with READ_ONLY_MODE=%s", async (mode, readOnly) => {
+  const restricted = mode === "public" && readOnly === "true";
+  const store = new (await import("../src/db/store.js")).Store(new FakePg().pool(), false, 5);
+  vi.spyOn(store, "pruneQuotas").mockResolvedValue();
+  vi.spyOn(store, "grantForToken").mockResolvedValue({ userId: "u", scopes: ["read"] });
+  vi.spyOn(store, "reserve").mockResolvedValue(true);
+  const list = vi.spyOn(store, "listAccounts").mockResolvedValue([]);
+  const app = createMailbridgeApp({
+    store, redis: Object.assign(new FakeRedis(), { incrementWindow: async () => 1 }),
+    log: { warn: vi.fn(), error: vi.fn() }, masterKey: MASTER_KEY,
+    config: { PUBLIC_URL: ORIGIN, AUTH_MODE: mode, READ_ONLY_MODE: readOnly, ATTACHMENT_LINKS_ENABLED: "false",
+      ...(mode === "public" && { OIDC_ISSUER: "https://issuer.example.test", OIDC_PROVIDERS: "google",
+        GOOGLE_ELIGIBILITY: "all", SQL_BEARER_ENABLED: "true", PREAUTH_PER_MINUTE: "50", QUOTA_PER_MINUTE: "5" }) },
+  });
+  await new Promise<void>(resolve => app.server.listen(0, "127.0.0.1", resolve));
+  const url = "http://127.0.0.1:" + (app.server.address() as AddressInfo).port + "/mcp";
+  const headers = { authorization: "Bearer " + BEARER, accept: "application/json, text/event-stream",
+    "content-type": "application/json" };
+  const max = 256 * 1024;
+  const rpc = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_accounts" } });
+  const exact = rpc.padEnd(max);
+  try {
+    expect((await fetch(url)).status).toBe(401);
+    const get = await fetch(url, { headers: { ...headers, accept: "text/event-stream" }, signal: AbortSignal.timeout(3000) });
+    expect(get.status).toBe(restricted ? 405 : 200);
+    if (restricted) expect(get.headers.get("allow")).toBe("POST");
+    await get.body?.cancel();
+
+    for (const body of [exact, exact + " "]) {
+      const response = await fetch(url, { method: "POST", headers, body });
+      if (restricted && body.length > max) {
+        expect(response.status).toBe(413);
+        expect(await response.text()).toBe("");
+      } else {
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toContain("text/event-stream");
+        expect(await response.text()).toContain('"result"');
+      }
+    }
+    expect(list).toHaveBeenCalledTimes(restricted ? 1 : 2);
+    if (!restricted) return;
+
+    // Leave the upload unfinished. A declared oversize request needs no body, and
+    // chunked requests must stop at the first byte over the limit without waiting for EOF.
+    const { request } = await import("node:http");
+    for (const declared of [true, false]) {
+      await new Promise<void>((resolve, reject) => {
+        const req = request(url, { method: "POST", headers: { ...headers,
+          ...(declared ? { "content-length": max + 1 } : { "transfer-encoding": "chunked" }) } }, res => {
+          const chunks: Buffer[] = [];
+          res.on("data", chunk => chunks.push(chunk));
+          res.on("end", () => {
+            req.destroy();
+            if (res.statusCode === 413 && !chunks.length && res.headers.connection === "close") resolve();
+            else reject(new Error("Expected an empty 413 response with connection close"));
+          });
+        });
+        req.on("error", reject);
+        req.setTimeout(3000, () => req.destroy(new Error("Upload was not rejected promptly")));
+        req.flushHeaders();
+        if (!declared) {
+          req.write(exact.slice(0, max / 2));
+          req.write(exact.slice(max / 2));
+          req.write(" ");
+        }
+      });
+    }
+    expect(list).toHaveBeenCalledTimes(1);
+  } finally {
+    app.server.closeAllConnections();
+    app.server.close();
+  }
+});

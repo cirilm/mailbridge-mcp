@@ -146,12 +146,21 @@ function adaptersOver(fetchImpl: FetchFn | undefined, enabled: boolean, transpor
   return (provider) => adapters[provider];
 }
 
-async function readJson(req: IncomingMessage): Promise<unknown> {
+const PUBLIC_READ_ONLY_LIMIT = 256 * 1024;
+const TOO_LARGE = Symbol("MCP request too large");
+
+async function readJson(req: IncomingMessage, publicReadOnly: boolean): Promise<unknown> {
+  const limit = publicReadOnly ? PUBLIC_READ_ONLY_LIMIT : 10 * 1024 * 1024;
+  if (publicReadOnly && Number(req.headers["content-length"]) > limit) return TOO_LARGE;
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of req) {
+  // Leave the socket open long enough to send 413 even when the upload is still in progress.
+  for await (const chunk of req.iterator({ destroyOnReturn: !publicReadOnly })) {
     size += (chunk as Buffer).length;
-    if (size > 10 * 1024 * 1024) throw new Error("Request too large");
+    if (size > limit) {
+      if (publicReadOnly) return TOO_LARGE;
+      throw new Error("Request too large");
+    }
     chunks.push(chunk as Buffer);
   }
   return chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined;
@@ -161,6 +170,7 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
 export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
   checkReadOnly(deps.config);
   const readOnly = deps.config.READ_ONLY_MODE === "true";
+  const publicReadOnly = readOnly && deps.config.AUTH_MODE === "public";
   const link = linkConfigFor(deps);
   const adapterFor = deps.adapterFor ?? adaptersOver(deps.fetchImpl, deps.config.IMAP_ENABLED === "true", deps.imapTransport);
   const toolDeps: ToolDeps = {
@@ -220,7 +230,9 @@ export function createMailbridgeApp(deps: AppDeps): MailbridgeApp {
     const grant = token && await auth.authenticate(token);
     if (!grant) return void res.writeHead(401, { "WWW-Authenticate": auth.challenge }).end();
     if (grant === "forbidden") return void res.writeHead(403).end();
-    const body = req.method === "POST" ? await readJson(req) : undefined;
+    if (publicReadOnly && req.method === "GET") return void res.writeHead(405, { Allow: "POST" }).end();
+    const body = req.method === "POST" ? await readJson(req, publicReadOnly) : undefined;
+    if (body === TOO_LARGE) return void res.writeHead(413, { Connection: "close" }).end();
     if (Array.isArray(body)) return void res.writeHead(400).end();
     const required = requiredScopes(body);
     if (required.some(s => !scopes.includes(s) || !grant.scopes.includes(s))) {
