@@ -16,8 +16,8 @@ node deploy/render.mjs "$INPUT_JSON" > "$OUTPUT_JSON" &&
 node deploy/access/split.mjs "$OUTPUT_JSON" "$NEW_DIRECTORY"
 ```
 
-The tests use disposable local copies and a fake kubectl. The renderer contract test
-skips when the sibling renderer is absent. The synthetic fixture freezes all 15
+The tests use disposable local copies and a fake kubectl. The contract test requires
+the release's sibling `deploy/render.mjs` and fails if absent. The synthetic fixture freezes all 15
 objects, including order, labels, commands, selectors, security contexts and references.
 Only the documented image digests, pull flag, peer labels, storage inputs and entrypoint
 can vary. Never deploy the synthetic fixture. Review fixture changes independently.
@@ -96,8 +96,11 @@ creates a fresh root-only 0600 `authorized-stage` in the private directory under
 the lock. Its exact contents are the stage name, one ASCII space, the independently
 recorded lowercase 64-hex SHA-256 of SHA256SUMS and one LF. Never preauthorize
 multiple stages. Remove unused permission promptly. A valid create invocation
-that obtains the lock consumes the permit even on stage mismatch, failed integrity
-check, preflight or API error. It repeats strict server dry-run for every object
+consumes the permit only after acquiring the lock, passing directory, lock and
+permit trust checks, and reading the permit. An unsafe permit remains in place.
+The administrator must remove it manually under the lock before reauthorizing.
+Once consumed, the permit stays spent even on stage mismatch, failed bundle
+integrity check, preflight or API error. Creation repeats strict server dry-run for every object
 before any create. Each successful stage writes a private digest receipt.
 
 Creation is sequential and non-atomic. Concurrent changes, admission or interruption

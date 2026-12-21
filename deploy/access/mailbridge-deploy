@@ -66,6 +66,7 @@ def inventory(lines):
     result = set()
     for line in lines:
         item = json.loads(line)
+        require(item['kind'] in RESOURCES)
         meta = item['metadata']
         require(meta['namespace'] == 'outlog' and meta['labels'][LABEL] == INSTANCE)
         result.add((item['kind'], meta['name']))
@@ -92,7 +93,8 @@ def query(kind, names, check_host):
     template += '{{else}}blocked{{end}}{{"\\n"}}{{end}}'
     if kind == 'Ingress' and check_host:
         conflict = '{{if or (not .) (eq . "mailbridge.outlog.eu" "*.outlog.eu")}}conflict{{"\\n"}}{{end}}'
-        template += ('{{range .spec.rules}}{{with .host}}' + conflict +
+        template += ('{{if .spec.defaultBackend}}conflict{{"\\n"}}{{end}}'
+                     '{{range .spec.rules}}{{with .host}}' + conflict +
                      '{{else}}conflict{{"\\n"}}{{end}}{{end}}'
                      '{{range .spec.tls}}{{range .hosts}}' + conflict + '{{end}}{{end}}')
     output = 'go-template=' + template + '{{end}}'
@@ -174,11 +176,11 @@ def run():
                 kube('create', '--validate=strict', '-f', '-', data=line)
             with (ROOT / (stage + '.done')).open('xb') as receipt:
                 receipt.write(digest.encode())
-        print('Stage complete')
+        print('Stage created' if creating else 'Server dry-run complete')
 
 
 if __name__ == '__main__':
     try:
         run()
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         sys.exit('Deployment stopped. Administrator inspection required.')

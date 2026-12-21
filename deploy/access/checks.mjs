@@ -38,9 +38,8 @@ test('synthetic inventory and rejected changes', () => {
   }
 });
 
-const renderer = new URL('../render.mjs', import.meta.url);
-test('renderer contract', { skip: !existsSync(renderer) }, async () => {
-  const { render } = await import(renderer);
+test('renderer contract', async () => {
+  const { render } = await import('../render.mjs');
   const digest = c => 'sha256:' + c.repeat(64);
   for (const privateRegistry of [true, false]) {
     const list = render({
@@ -54,7 +53,7 @@ test('renderer contract', { skip: !existsSync(renderer) }, async () => {
 });
 
 const stub = String.raw`#!/usr/bin/python3 -IS
-import json, os, sys
+import json, os, signal, sys, time
 from pathlib import Path
 base = Path(__file__).parent
 args = sys.argv[1:]
@@ -64,6 +63,10 @@ with (base/'calls').open('a') as log:
 print('private diagnostic', file=sys.stderr)
 mode = (base/'mode').read_text()
 if 'get' in args:
+    if mode == 'timeout': time.sleep(10)
+    if mode == 'interrupt': os.kill(os.getppid(), signal.SIGINT)
+    if mode == 'default' and '{{if .spec.defaultBackend}}conflict' in args[-1]:
+        print('conflict')
     if mode == 'host' and 'ingresses.networking.k8s.io' in args:
         print('conflict')
     if mode == 'name' and '--field-selector' in args:
@@ -73,7 +76,8 @@ if 'get' in args:
     for line in (base/'live').read_text().splitlines():
         obj = json.loads(line)
         if args[8].split('.')[0] == obj['kind'].lower().replace('policy', 'policie') + 's':
-            print(obj['metadata']['name'], 'ok')
+            unready = mode == 'unready' and obj['kind'] == 'Deployment'
+            print(obj['metadata']['name'], 'blocked' if unready else 'ok')
 elif 'create' in args:
     print('private output')
     if '--dry-run=server' in args:
@@ -107,6 +111,8 @@ function setup(t) {
     assert.ifError(result.error);
     assert.equal(result.status, success ? 0 : 1, command + ' ' + result.stderr);
     assert.doesNotMatch(result.stdout + result.stderr, /private|Traceback/);
+    if (!success) assert.equal(result.stderr, 'Deployment stopped. Administrator inspection required.\n');
+    return result.stdout.trim();
   }
   const authorize = stage => put('authorized-stage', stage + ' ' + digest + '\n');
   const calls = () => read(path('calls')).split('\n').filter(Boolean).map(JSON.parse);
@@ -117,6 +123,11 @@ test('closed argv, trust checks, integrity, prerequisites and replay', t => {
   const { path, run, put, authorize, calls } = setup(t);
   for (const cmd of ['apply app', 'create app extra', 'status x', 'dry-run ../app', 'create bootstrap',
     'dry-run app', 'dry-run ingress', 'get secrets', 'delete bootstrap']) run(cmd);
+  authorize('bootstrap');
+  chmodSync(path('authorized-stage'), 0o644);
+  run('create bootstrap');
+  assert.ok(existsSync(path('authorized-stage')));
+  unlinkSync(path('authorized-stage'));
   authorize('app');
   run('create bootstrap');
   assert.ok(!existsSync(path('authorized-stage')));
@@ -133,9 +144,44 @@ test('closed argv, trust checks, integrity, prerequisites and replay', t => {
   assert.deepEqual(calls(), []);
 });
 
+test('unknown resource kind fails even with matching checksums', t => {
+  const { path, put, run, calls } = setup(t);
+  const bytes = read(path('bootstrap.jsonl')).replace('"kind":"NetworkPolicy"', '"kind":"Secret"');
+  assert.ok(bytes.includes('"kind":"Secret"'));
+  put('bootstrap.jsonl', bytes);
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  put('SHA256SUMS', read(path('SHA256SUMS')).replace(/^[a-f0-9]{64}/, hash));
+  run('status');
+  assert.deepEqual(calls(), []);
+});
+
+test('timeout and interruption stop preflight with a fixed error', t => {
+  const { path, put, run, authorize, calls } = setup(t);
+  put('wrapper', read(path('wrapper')).replace('timeout=60', 'timeout=1'));
+  for (const mode of ['timeout', 'interrupt']) {
+    put('mode', mode);
+    authorize('bootstrap');
+    run('create bootstrap');
+    assert.ok(!existsSync(path('authorized-stage')));
+  }
+  assert.deepEqual(calls().map(([argv]) => argv[7]), ['get', 'get']);
+});
+
+test('unready prerequisite blocks app creation', t => {
+  const { path, put, run, authorize, calls } = setup(t);
+  put('bootstrap.done', createHash('sha256').update(read(path('SHA256SUMS'))).digest('hex'));
+  put('live', read(path('bootstrap.jsonl')));
+  put('mode', 'unready');
+  authorize('app');
+  run('create app');
+  assert.ok(!existsSync(path('authorized-stage')));
+  assert.ok(calls().some(([argv]) => argv.at(-1).includes('.status.readyReplicas')));
+  assert.ok(calls().every(([argv]) => argv[7] === 'get'));
+});
+
 test('collisions, rejected dry run and partial creation stop and burn permits', t => {
   const { path, run, put, authorize, calls } = setup(t);
-  for (const mode of ['host', 'name', 'instance', 'dry', 'fail']) {
+  for (const mode of ['host', 'default', 'name', 'instance', 'dry', 'fail']) {
     put('mode', mode);
     authorize('bootstrap');
     run('create bootstrap');
@@ -152,9 +198,9 @@ test('isolated environment, fixed scope, dry run before exact creates, ordered s
   run('status', true);
   for (const stage of ['bootstrap', 'app', 'ingress']) {
     authorize(stage);
-    run('dry-run ' + stage, true);
+    assert.equal(run('dry-run ' + stage, true), 'Server dry-run complete');
     assert.ok(existsSync(path('authorized-stage')));
-    run('create ' + stage, true);
+    assert.equal(run('create ' + stage, true), 'Stage created');
     run('create ' + stage);
     assert.ok(existsSync(path(stage + '.done')));
   }
